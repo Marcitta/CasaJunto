@@ -39,7 +39,8 @@ const RELEASE_ALLOWED_KEYS = new Set([
 const RECONCILE_ALLOWED_KEYS = new Set([
   'familyId',
   'actions',
-  'expectedConsistencyVersion'
+  'expectedConsistencyVersion',
+  'expectedAuditStateHash'
 ]);
 
 const RECONCILE_ACTION_ALLOWED_KEYS = new Set([
@@ -106,9 +107,9 @@ function extractRawBearerToken(request: CallableRequest<unknown>): string | null
 }
 
 /**
- * Verificação criptográfica e de sessão ativa no servidor via Firebase Admin Auth.
- * Garante rejeição de tokens ausentes, malformados, expirados ou de usuários desabilitados/inexistentes,
- * inclusive dentro do Firebase Emulator (onde skipTokenVerification do runtime pode decodificar sem verificar exp/usuário).
+ * Verificação criptográfica, de revogação e de sessão ativa no servidor via Firebase Admin Auth.
+ * Usa `verifyIdToken(rawToken, true)` (checkRevoked=true) e valida expiração + disabled/existência
+ * inclusive dentro do Firebase Emulator.
  */
 export async function verifyAuthenticatedCallableUid(
   request: CallableRequest<unknown>,
@@ -125,9 +126,20 @@ export async function verifyAuthenticatedCallableUid(
 
   let decoded: { uid?: string; exp?: number };
   try {
-    decoded = await authInstance.verifyIdToken(rawToken);
-  } catch {
-    throw new HttpsError('unauthenticated', 'Token de autenticação inválido ou expirado.', {
+    decoded = await authInstance.verifyIdToken(rawToken, true);
+  } catch (err: any) {
+    const errCode = typeof err?.code === 'string' ? err.code : '';
+    if (errCode === 'auth/id-token-revoked') {
+      throw new HttpsError('unauthenticated', 'Sessão revogada. Faça login novamente.', {
+        domainCode: 'UNAUTHENTICATED'
+      });
+    }
+    if (errCode === 'auth/user-disabled') {
+      throw new HttpsError('unauthenticated', 'Conta de usuário desabilitada.', {
+        domainCode: 'UNAUTHENTICATED'
+      });
+    }
+    throw new HttpsError('unauthenticated', 'Token de autenticação inválido, revogado ou expirado.', {
       domainCode: 'UNAUTHENTICATED'
     });
   }
@@ -262,18 +274,25 @@ export async function handleReconcileFamilyRoutines(
   assertPlainObject(request.data, 'payload');
   assertAllowedKeysOnly(request.data, RECONCILE_ALLOWED_KEYS, 'reconcileFamilyRoutines');
 
-  const { familyId, actions, expectedConsistencyVersion } = request.data;
+  const { familyId, actions, expectedConsistencyVersion, expectedAuditStateHash } = request.data;
   assertSafeId(familyId, 'familyId', 128);
 
   if (
-    expectedConsistencyVersion !== undefined &&
-    (typeof expectedConsistencyVersion !== 'number' ||
-      !Number.isInteger(expectedConsistencyVersion) ||
-      expectedConsistencyVersion < 1)
+    typeof expectedConsistencyVersion !== 'number' ||
+    !Number.isInteger(expectedConsistencyVersion) ||
+    expectedConsistencyVersion < 1
   ) {
     throw new HttpsError(
       'invalid-argument',
-      'expectedConsistencyVersion inválido.',
+      'expectedConsistencyVersion obrigatório e deve ser um inteiro >= 1.',
+      { domainCode: 'INVALID_ARGUMENT' }
+    );
+  }
+
+  if (typeof expectedAuditStateHash !== 'string' || !/^[a-f0-9]{64}$/.test(expectedAuditStateHash)) {
+    throw new HttpsError(
+      'invalid-argument',
+      'expectedAuditStateHash obrigatório e deve ser SHA-256 hex válido de 64 caracteres.',
       { domainCode: 'INVALID_ARGUMENT' }
     );
   }
@@ -309,6 +328,7 @@ export async function handleReconcileFamilyRoutines(
       familyId,
       callerUid,
       expectedConsistencyVersion,
+      expectedAuditStateHash,
       actions: typedActions
     });
   } catch (err) {

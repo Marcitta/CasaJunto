@@ -62,12 +62,14 @@ export type ServerSuspensionReleaseExecutor = (params: {
 
 export type ServerReconciliationExecutor = (params: {
   familyId: string;
+  expectedConsistencyVersion: number;
+  expectedAuditStateHash: string;
   actions: {
     indexesToArchive?: string[];
     indexesToCreateOrUpdate?: RoutineIndexDoc[];
     tasksToDeactivate?: string[];
   };
-}) => Promise<{ reconciledCount: number; newConsistencyVersion: number }>;
+}) => Promise<{ reconciledCount: number; newConsistencyVersion: number; auditStateHash?: string }>;
 
 let registeredServerReleaseExecutor: ServerSuspensionReleaseExecutor | null = null;
 let registeredServerReconciliationExecutor: ServerReconciliationExecutor | null = null;
@@ -346,9 +348,10 @@ export class RoutineConsistencyChecker {
   }
 
   /**
-   * AUD-HF3-03 / AUD-HF3-HF2-02:
+   * AUD-HF3-03 / AUD-HF3-HF2-02 / G2-HF1:
    * Delega ações de reconciliação estrutural sob suspensão exclusivamente para a autoridade confiável
-   * de servidor (Admin SDK), garantindo que `consistencyVersion` nunca seja incrementado por clientes.
+   * de servidor (Admin SDK), exigindo `expectedConsistencyVersion` e `expectedAuditStateHash`
+   * explicitamente obtidos do estado autoritativo planejado (ZERO fallback automático).
    */
   static async reconcileFamilyRoutinesWhileSuspended(
     _db: Firestore,
@@ -358,10 +361,12 @@ export class RoutineConsistencyChecker {
       indexesToCreateOrUpdate?: RoutineIndexDoc[];
       tasksToDeactivate?: string[];
     },
-    options?: {
+    options: {
+      expectedConsistencyVersion: number;
+      expectedAuditStateHash: string;
       serverReconciliationExecutor?: ServerReconciliationExecutor;
     }
-  ): Promise<{ reconciledCount: number; newConsistencyVersion: number }> {
+  ): Promise<{ reconciledCount: number; newConsistencyVersion: number; auditStateHash?: string }> {
     const executor = options?.serverReconciliationExecutor || registeredServerReconciliationExecutor;
     if (!executor) {
       throw new Error(
@@ -369,7 +374,32 @@ export class RoutineConsistencyChecker {
       );
     }
 
-    return await executor({ familyId, actions });
+    if (
+      !options ||
+      typeof options.expectedConsistencyVersion !== 'number' ||
+      !Number.isInteger(options.expectedConsistencyVersion) ||
+      options.expectedConsistencyVersion < 1
+    ) {
+      throw new Error(
+        '[RoutineConsistencyChecker] G2-HF1: expectedConsistencyVersion obrigatório e deve ser um inteiro >= 1 obtido do estado autoritativo planejado (fallback automático proibido).'
+      );
+    }
+
+    if (
+      typeof options.expectedAuditStateHash !== 'string' ||
+      !/^[a-f0-9]{64}$/.test(options.expectedAuditStateHash)
+    ) {
+      throw new Error(
+        '[RoutineConsistencyChecker] G2-HF1: expectedAuditStateHash obrigatório em formato SHA-256 hex válido (fallback automático proibido).'
+      );
+    }
+
+    return await executor({
+      familyId,
+      expectedConsistencyVersion: options.expectedConsistencyVersion,
+      expectedAuditStateHash: options.expectedAuditStateHash,
+      actions
+    });
   }
 
   /**

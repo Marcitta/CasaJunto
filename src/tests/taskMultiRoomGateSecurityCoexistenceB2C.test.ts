@@ -164,6 +164,8 @@ export async function runTaskMultiRoomGateSecurityCoexistenceB2CTests(): Promise
 
   const serverReconciliationExecutor = async (params: {
     familyId: string;
+    expectedConsistencyVersion: number;
+    expectedAuditStateHash: string;
     actions: {
       indexesToArchive?: string[];
       indexesToCreateOrUpdate?: RoutineIndexDoc[];
@@ -180,11 +182,14 @@ export async function runTaskMultiRoomGateSecurityCoexistenceB2CTests(): Promise
       firestoreDb: adminDb as any,
       idToken,
       familyId: params.familyId,
+      expectedConsistencyVersion: params.expectedConsistencyVersion,
+      expectedAuditStateHash: params.expectedAuditStateHash,
       actions: params.actions
     });
     return {
       reconciledCount: res.reconciledCount,
-      newConsistencyVersion: res.newConsistencyVersion
+      newConsistencyVersion: res.newConsistencyVersion,
+      auditStateHash: res.auditStateHash
     };
   };
 
@@ -2204,7 +2209,8 @@ export async function runTaskMultiRoomGateSecurityCoexistenceB2CTests(): Promise
         throw new Error('Liberação deveria ter sido bloqueada antes da reconciliação');
       }
 
-      // 5. Procedimento de reconciliação administrativa é executado com isReconciliation: true
+      // 5. Procedimento de reconciliação administrativa é executado com plano autoritativo (versão + hash)
+      const preRec27 = await RoutineConsistencyChecker.fetchServerConsistencyState(db, testFamId);
       const { reconciledCount } = await RoutineConsistencyChecker.reconcileFamilyRoutinesWhileSuspended(
         db,
         testFamId,
@@ -2220,6 +2226,10 @@ export async function runTaskMultiRoomGateSecurityCoexistenceB2CTests(): Promise
               lastOperationId: 'op_reconcile_27'
             }
           ]
+        },
+        {
+          expectedConsistencyVersion: preRec27.consistencyVersion,
+          expectedAuditStateHash: preRec27.auditStateHash
         }
       );
 
@@ -2596,10 +2606,18 @@ export async function runTaskMultiRoomGateSecurityCoexistenceB2CTests(): Promise
 
       // Parte A: Reconciliação REAL ocorre ENTRE a pré-auditoria do cliente e a liberação no servidor
       const preState = await RoutineConsistencyChecker.fetchServerConsistencyState(db, testFamId);
-      await RoutineConsistencyChecker.reconcileFamilyRoutinesWhileSuspended(db, testFamId, {
-        tasksToDeactivate: ['ft_rec_32'],
-        indexesToArchive: ['tm_espelho___sala'] // Reconciliação efetiva incrementa consistencyVersion (1 -> 2)
-      });
+      await RoutineConsistencyChecker.reconcileFamilyRoutinesWhileSuspended(
+        db,
+        testFamId,
+        {
+          tasksToDeactivate: ['ft_rec_32'],
+          indexesToArchive: ['tm_espelho___sala'] // Reconciliação efetiva incrementa consistencyVersion (1 -> 2)
+        },
+        {
+          expectedConsistencyVersion: preState.consistencyVersion,
+          expectedAuditStateHash: preState.auditStateHash
+        }
+      );
 
       let versionConflictCaught = false;
       try {
@@ -2826,9 +2844,18 @@ export async function runTaskMultiRoomGateSecurityCoexistenceB2CTests(): Promise
       }
 
       // Reconciliação legítima estrita (arquivamento do órfão) deve funcionar
-      const { reconciledCount } = await RoutineConsistencyChecker.reconcileFamilyRoutinesWhileSuspended(db, testFamId, {
-        indexesToArchive: ['tm_orphan___cozinha']
-      });
+      const preRec34 = await RoutineConsistencyChecker.fetchServerConsistencyState(db, testFamId);
+      const { reconciledCount } = await RoutineConsistencyChecker.reconcileFamilyRoutinesWhileSuspended(
+        db,
+        testFamId,
+        {
+          indexesToArchive: ['tm_orphan___cozinha']
+        },
+        {
+          expectedConsistencyVersion: preRec34.consistencyVersion,
+          expectedAuditStateHash: preRec34.auditStateHash
+        }
+      );
       if (reconciledCount !== 1) {
         throw new Error(`Reconciliação legítima de índice órfão falhou: reconciledCount=${reconciledCount}`);
       }
@@ -2895,20 +2922,29 @@ export async function runTaskMultiRoomGateSecurityCoexistenceB2CTests(): Promise
       }
 
       // 2. Reconciliação estrita corrige ambos os desvios
-      await RoutineConsistencyChecker.reconcileFamilyRoutinesWhileSuspended(db, testFamId, {
-        indexesToArchive: ['tm_orphan___banheiro'],
-        indexesToCreateOrUpdate: [
-          {
-            taskMasterId: 'tm_passar_pano',
-            roomId: 'cozinha',
-            canonicalRoutineId: 'ft_e2e_35',
-            status: 'ACTIVE',
-            createdAt: new Date().toISOString(),
-            updatedAt: new Date().toISOString(),
-            lastOperationId: 'op_rec_35'
-          }
-        ]
-      });
+      const preRec35 = await RoutineConsistencyChecker.fetchServerConsistencyState(db, testFamId);
+      await RoutineConsistencyChecker.reconcileFamilyRoutinesWhileSuspended(
+        db,
+        testFamId,
+        {
+          indexesToArchive: ['tm_orphan___banheiro'],
+          indexesToCreateOrUpdate: [
+            {
+              taskMasterId: 'tm_passar_pano',
+              roomId: 'cozinha',
+              canonicalRoutineId: 'ft_e2e_35',
+              status: 'ACTIVE',
+              createdAt: new Date().toISOString(),
+              updatedAt: new Date().toISOString(),
+              lastOperationId: 'op_rec_35'
+            }
+          ]
+        },
+        {
+          expectedConsistencyVersion: preRec35.consistencyVersion,
+          expectedAuditStateHash: preRec35.auditStateHash
+        }
+      );
 
       // 3. Liberação legítima via servidor confiável aprova
       const releaseRes = await RoutineConsistencyChecker.executeSuspensionRelease(db, testFamId, adminUid);
@@ -3231,6 +3267,8 @@ export async function runTaskMultiRoomGateSecurityCoexistenceB2CTests(): Promise
             firestoreDb: adminDb as any,
             idToken,
             familyId: testFamId,
+            expectedConsistencyVersion: 1,
+            expectedAuditStateHash: validHash38,
             actions: {
               indexesToCreateOrUpdate: [
                 {
@@ -3504,13 +3542,23 @@ export async function runTaskMultiRoomGateSecurityCoexistenceB2CTests(): Promise
         lastOperationId: 'op_init'
       });
 
+      const preRec40 = await RoutineConsistencyChecker.fetchServerConsistencyState(db, testFamId);
+
       // 1. Cliente sem executor servidor configurado falha fechado
       let failClosedNoExecutor = false;
       RoutineConsistencyChecker.setServerReconciliationExecutor(null);
       try {
-        await RoutineConsistencyChecker.reconcileFamilyRoutinesWhileSuspended(db, testFamId, {
-          indexesToArchive: ['tm_orphan___cozinha']
-        });
+        await RoutineConsistencyChecker.reconcileFamilyRoutinesWhileSuspended(
+          db,
+          testFamId,
+          {
+            indexesToArchive: ['tm_orphan___cozinha']
+          },
+          {
+            expectedConsistencyVersion: preRec40.consistencyVersion,
+            expectedAuditStateHash: preRec40.auditStateHash
+          }
+        );
       } catch {
         failClosedNoExecutor = true;
       } finally {
@@ -3520,7 +3568,15 @@ export async function runTaskMultiRoomGateSecurityCoexistenceB2CTests(): Promise
       // 2. Invocação vazia (no-op) no servidor rejeitada sem incrementar consistencyVersion
       let emptyReconcileRejected = false;
       try {
-        await RoutineConsistencyChecker.reconcileFamilyRoutinesWhileSuspended(db, testFamId, {});
+        await RoutineConsistencyChecker.reconcileFamilyRoutinesWhileSuspended(
+          db,
+          testFamId,
+          {},
+          {
+            expectedConsistencyVersion: preRec40.consistencyVersion,
+            expectedAuditStateHash: preRec40.auditStateHash
+          }
+        );
       } catch {
         emptyReconcileRejected = true;
       }
@@ -3531,9 +3587,17 @@ export async function runTaskMultiRoomGateSecurityCoexistenceB2CTests(): Promise
       }
 
       // 3. Reconciliação válida no servidor incrementa consistencyVersion (1 -> 2)
-      const recRes = await RoutineConsistencyChecker.reconcileFamilyRoutinesWhileSuspended(db, testFamId, {
-        indexesToArchive: ['tm_orphan___cozinha']
-      });
+      const recRes = await RoutineConsistencyChecker.reconcileFamilyRoutinesWhileSuspended(
+        db,
+        testFamId,
+        {
+          indexesToArchive: ['tm_orphan___cozinha']
+        },
+        {
+          expectedConsistencyVersion: preRec40.consistencyVersion,
+          expectedAuditStateHash: preRec40.auditStateHash
+        }
+      );
       const afterRecFam = await adminDb.collection('families').doc(testFamId).get();
 
       if (recRes.reconciledCount !== 1 || recRes.newConsistencyVersion !== 2 || afterRecFam.data()?.consistencyVersion !== 2) {
@@ -3705,19 +3769,28 @@ export async function runTaskMultiRoomGateSecurityCoexistenceB2CTests(): Promise
       }
 
       // 2. Reconciliação no servidor corrige índice desindexado
-      const rec = await RoutineConsistencyChecker.reconcileFamilyRoutinesWhileSuspended(db, testFamId, {
-        indexesToCreateOrUpdate: [
-          {
-            taskMasterId: 'tm_rega',
-            roomId: 'varanda',
-            canonicalRoutineId: 'ft_reg_42',
-            status: 'ACTIVE',
-            createdAt: new Date().toISOString(),
-            updatedAt: new Date().toISOString(),
-            lastOperationId: 'op_reg_42'
-          }
-        ]
-      });
+      const preRec42 = await RoutineConsistencyChecker.fetchServerConsistencyState(db, testFamId);
+      const rec = await RoutineConsistencyChecker.reconcileFamilyRoutinesWhileSuspended(
+        db,
+        testFamId,
+        {
+          indexesToCreateOrUpdate: [
+            {
+              taskMasterId: 'tm_rega',
+              roomId: 'varanda',
+              canonicalRoutineId: 'ft_reg_42',
+              status: 'ACTIVE',
+              createdAt: new Date().toISOString(),
+              updatedAt: new Date().toISOString(),
+              lastOperationId: 'op_reg_42'
+            }
+          ]
+        },
+        {
+          expectedConsistencyVersion: preRec42.consistencyVersion,
+          expectedAuditStateHash: preRec42.auditStateHash
+        }
+      );
 
       // 3. Liberação backend-only emite AUDIT_PASSED (serverVerified=true)
       const rel = await RoutineConsistencyChecker.executeSuspensionRelease(db, testFamId, adminUid);
@@ -4592,6 +4665,8 @@ export async function runTaskMultiRoomGateSecurityCoexistenceB2CTests(): Promise
         firestoreDb: adminDb as any,
         idToken: adminToken,
         familyId: testFamId,
+        expectedConsistencyVersion: 1,
+        expectedAuditStateHash: validHashOfBrokenState,
         actions: {
           indexesToCreateOrUpdate: [
             {
@@ -4774,19 +4849,28 @@ export async function runTaskMultiRoomGateSecurityCoexistenceB2CTests(): Promise
       }
 
       // 2. Reconciliação sob suspensão via RoutineConsistencyChecker
-      const recRes = await RoutineConsistencyChecker.reconcileFamilyRoutinesWhileSuspended(db, famPilot, {
-        indexesToCreateOrUpdate: [
-          {
-            taskMasterId: 'tm_varanda_52',
-            roomId: 'varanda',
-            canonicalRoutineId: 'ft_52',
-            status: 'ACTIVE',
-            createdAt: new Date().toISOString(),
-            updatedAt: new Date().toISOString(),
-            lastOperationId: 'op_52'
-          }
-        ]
-      });
+      const preRec52 = await RoutineConsistencyChecker.fetchServerConsistencyState(db, famPilot);
+      const recRes = await RoutineConsistencyChecker.reconcileFamilyRoutinesWhileSuspended(
+        db,
+        famPilot,
+        {
+          indexesToCreateOrUpdate: [
+            {
+              taskMasterId: 'tm_varanda_52',
+              roomId: 'varanda',
+              canonicalRoutineId: 'ft_52',
+              status: 'ACTIVE',
+              createdAt: new Date().toISOString(),
+              updatedAt: new Date().toISOString(),
+              lastOperationId: 'op_52'
+            }
+          ]
+        },
+        {
+          expectedConsistencyVersion: preRec52.consistencyVersion,
+          expectedAuditStateHash: preRec52.auditStateHash
+        }
+      );
 
       // 3. Liberação ponta a ponta com expectedAuditStateHash obrigatório
       const relRes = await RoutineConsistencyChecker.executeSuspensionRelease(db, famPilot, adminUid);

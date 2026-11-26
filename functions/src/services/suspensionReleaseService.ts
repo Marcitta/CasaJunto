@@ -99,14 +99,20 @@ export interface ServerReconciliationParams {
   firestoreDb?: Firestore;
   familyId: string;
   callerUid: string;
-  expectedConsistencyVersion?: number;
+  /** G2-HF1 (BLOCO A): Versão autoritativa obrigatória obtida no plano de reconciliação (sem fallback). */
+  expectedConsistencyVersion: number;
+  /** G2-HF1 (BLOCO A.6): Digest SHA-256 obrigatório do estado estrutural planejado (cobre mutações diretas em subcoleções). */
+  expectedAuditStateHash: string;
   actions: ServerReconciliationActions;
+  /** Hook determinístico exclusivo para testes de concorrência dentro da transação */
+  onAfterReadsHook?: () => Promise<void>;
 }
 
 export interface ServerReconciliationResult {
   reconciledCount: number;
   previousConsistencyVersion: number;
   newConsistencyVersion: number;
+  auditStateHash: string;
 }
 
 function sanitizeKeyComponent(comp: string): string {
@@ -395,18 +401,41 @@ export class SuspensionReleaseService {
       throw new SuspensionReleaseError('UNAUTHENTICATED', 'Token de autenticação ausente.');
     }
 
-    let decoded;
+    let decoded: { uid?: string; exp?: number };
     try {
-      decoded = await auth.verifyIdToken(idToken);
+      decoded = await auth.verifyIdToken(idToken, true);
     } catch (err: any) {
+      const errCode = typeof err?.code === 'string' ? err.code : '';
+      if (errCode === 'auth/id-token-revoked') {
+        throw new SuspensionReleaseError('UNAUTHENTICATED', 'Token de autenticação revogado.');
+      }
+      if (errCode === 'auth/user-disabled') {
+        throw new SuspensionReleaseError('UNAUTHENTICATED', 'Conta de usuário desabilitada.');
+      }
       throw new SuspensionReleaseError(
         'UNAUTHENTICATED',
-        `Token de autenticação inválido ou expirado: ${err?.message || 'verifyIdToken failed'}`
+        'Token de autenticação inválido, revogado ou expirado.'
       );
     }
 
     if (!decoded?.uid) {
       throw new SuspensionReleaseError('UNAUTHENTICATED', 'UID ausente no token verificado.');
+    }
+
+    if (typeof decoded.exp === 'number' && decoded.exp * 1000 <= Date.now()) {
+      throw new SuspensionReleaseError('UNAUTHENTICATED', 'Token de autenticação expirado.');
+    }
+
+    try {
+      const userRecord = await auth.getUser(decoded.uid);
+      if (userRecord?.disabled) {
+        throw new SuspensionReleaseError('UNAUTHENTICATED', 'Conta de usuário desabilitada.');
+      }
+    } catch (err) {
+      if (err instanceof SuspensionReleaseError) {
+        throw err;
+      }
+      throw new SuspensionReleaseError('UNAUTHENTICATED', 'Usuário autenticado não encontrado.');
     }
 
     return decoded.uid;
@@ -450,23 +479,39 @@ export class SuspensionReleaseService {
 
   /**
    * Verifica token Firebase ID no servidor e executa reconciliação estrita sob suspensão,
-   * incrementando `consistencyVersion` atomicamente exclusivamente no servidor (AUD-HF3-HF2-02).
+   * exigindo expectedConsistencyVersion + expectedAuditStateHash e incrementando
+   * `consistencyVersion` atomicamente exclusivamente no servidor (AUD-HF3-HF2-02 / G2-HF1).
    */
   public static async verifyIdTokenAndReconcile(params: {
     auth: Auth;
     firestoreDb?: Firestore;
     idToken: string;
     familyId: string;
+    expectedConsistencyVersion: number;
+    expectedAuditStateHash: string;
     actions: ServerReconciliationActions;
+    onAfterReadsHook?: () => Promise<void>;
   }): Promise<ServerReconciliationResult> {
-    const { auth, firestoreDb, idToken, familyId, actions } = params;
+    const {
+      auth,
+      firestoreDb,
+      idToken,
+      familyId,
+      expectedConsistencyVersion,
+      expectedAuditStateHash,
+      actions,
+      onAfterReadsHook
+    } = params;
     const callerUid = await this.verifyCallerUidFromToken(auth, idToken);
 
     return await this.executeServerReconciliation({
       firestoreDb,
       familyId,
       callerUid,
-      actions
+      expectedConsistencyVersion,
+      expectedAuditStateHash,
+      actions,
+      onAfterReadsHook
     });
   }
 
@@ -482,20 +527,26 @@ export class SuspensionReleaseService {
       familyId,
       callerUid,
       expectedConsistencyVersion,
-      actions
+      expectedAuditStateHash,
+      actions,
+      onAfterReadsHook
     } = params;
 
     this.assertSafeIdentifier(familyId, 'familyId', 128, 'INVALID_ARGUMENT');
     this.assertSafeIdentifier(callerUid, 'callerUid', 128, 'UNAUTHENTICATED');
 
     if (
-      expectedConsistencyVersion !== undefined &&
-      (typeof expectedConsistencyVersion !== 'number' ||
-        !Number.isInteger(expectedConsistencyVersion) ||
-        expectedConsistencyVersion < 1)
+      typeof expectedConsistencyVersion !== 'number' ||
+      !Number.isInteger(expectedConsistencyVersion) ||
+      expectedConsistencyVersion < 1
     ) {
-      throw new SuspensionReleaseError('INVALID_ARGUMENT', 'expectedConsistencyVersion inválido.');
+      throw new SuspensionReleaseError(
+        'INVALID_ARGUMENT',
+        'expectedConsistencyVersion obrigatório e deve ser um inteiro >= 1.'
+      );
     }
+
+    this.assertValidExpectedAuditStateHash(expectedAuditStateHash);
 
     if (!actions || typeof actions !== 'object' || Array.isArray(actions)) {
       throw new SuspensionReleaseError('INVALID_ARGUMENT', 'Ações de reconciliação ausentes.');
@@ -536,6 +587,13 @@ export class SuspensionReleaseService {
       (actions.indexesToArchive?.length || 0) +
       (actions.indexesToCreateOrUpdate?.length || 0);
 
+    if (totalRequestedActions === 0) {
+      throw new SuspensionReleaseError(
+        'INVALID_ARGUMENT',
+        'Reconciliação rejeitada: informe ao menos uma ação explícita permitida.'
+      );
+    }
+
     if (totalRequestedActions > MAX_RECONCILIATION_BATCH_SIZE) {
       throw new SuspensionReleaseError(
         'INVALID_ARGUMENT',
@@ -543,11 +601,87 @@ export class SuspensionReleaseService {
       );
     }
 
+    // G2-HF1 (BLOCO D): Rejeitar duplicidades e ações contraditórias no mesmo lote antes da transação
+    const seenTaskDeactivations = new Set<string>();
     for (const taskId of actions.tasksToDeactivate || []) {
       this.assertSafeIdentifier(taskId, 'tasksToDeactivate[].taskId', 128);
+      if (seenTaskDeactivations.has(taskId)) {
+        throw new SuspensionReleaseError(
+          'INVALID_ARGUMENT',
+          `Ação duplicada rejeitada: FamilyTask '${taskId}' aparece múltiplas vezes em tasksToDeactivate.`
+        );
+      }
+      seenTaskDeactivations.add(taskId);
     }
+
+    const seenArchiveKeys = new Set<string>();
     for (const idxKey of actions.indexesToArchive || []) {
       this.assertSafeIdentifier(idxKey, 'indexesToArchive[].indexKey', 256);
+      if (seenArchiveKeys.has(idxKey)) {
+        throw new SuspensionReleaseError(
+          'INVALID_ARGUMENT',
+          `Ação duplicada rejeitada: routineIndex '${idxKey}' aparece múltiplas vezes em indexesToArchive.`
+        );
+      }
+      seenArchiveKeys.add(idxKey);
+    }
+
+    const allowedIndexInputKeys = new Set([
+      'taskMasterId',
+      'roomId',
+      'canonicalRoutineId',
+      'status',
+      'createdAt',
+      'updatedAt',
+      'lastOperationId',
+      'lastOperationType'
+    ]);
+    const seenCreateOrUpdateKeys = new Map<string, ServerReconciliationIndexInput>();
+    for (const idxDoc of actions.indexesToCreateOrUpdate || []) {
+      if (!idxDoc || typeof idxDoc !== 'object' || Array.isArray(idxDoc)) {
+        throw new SuspensionReleaseError(
+          'INVALID_ARGUMENT',
+          'Reconciliação rejeitada: payload inválido em indexesToCreateOrUpdate.'
+        );
+      }
+      for (const k of Object.keys(idxDoc)) {
+        if (!allowedIndexInputKeys.has(k)) {
+          throw new SuspensionReleaseError(
+            'INVALID_ARGUMENT',
+            `Reconciliação rejeitada: campo não permitido '${k}' em indexesToCreateOrUpdate.`
+          );
+        }
+      }
+      if (
+        (idxDoc.status !== 'ACTIVE' && idxDoc.status !== 'ARCHIVED') ||
+        (idxDoc.lastOperationType !== undefined && typeof idxDoc.lastOperationType !== 'string') ||
+        (idxDoc.createdAt !== undefined && (typeof idxDoc.createdAt !== 'string' || idxDoc.createdAt.length > 64)) ||
+        (idxDoc.updatedAt !== undefined && (typeof idxDoc.updatedAt !== 'string' || idxDoc.updatedAt.length > 64))
+      ) {
+        throw new SuspensionReleaseError(
+          'INVALID_ARGUMENT',
+          'Reconciliação rejeitada: payload inválido em indexesToCreateOrUpdate.'
+        );
+      }
+      this.assertSafeIdentifier(idxDoc.taskMasterId, 'taskMasterId', 128);
+      this.assertSafeIdentifier(idxDoc.roomId, 'roomId', 128);
+      this.assertSafeIdentifier(idxDoc.canonicalRoutineId, 'canonicalRoutineId', 128);
+      this.assertSafeIdentifier(idxDoc.lastOperationId, 'lastOperationId', 128);
+
+      const key = buildRoutineIndexKey(idxDoc.taskMasterId, idxDoc.roomId);
+      if (seenCreateOrUpdateKeys.has(key)) {
+        throw new SuspensionReleaseError(
+          'INVALID_ARGUMENT',
+          `Ação duplicada rejeitada: routineIndex '${key}' aparece múltiplas vezes em indexesToCreateOrUpdate.`
+        );
+      }
+      if (seenArchiveKeys.has(key)) {
+        throw new SuspensionReleaseError(
+          'INVALID_ARGUMENT',
+          `Ação contraditória rejeitada: routineIndex '${key}' não pode constar simultaneamente em indexesToArchive e indexesToCreateOrUpdate.`
+        );
+      }
+      seenCreateOrUpdateKeys.set(key, idxDoc);
     }
 
     const familyRef = firestoreDb.collection('families').doc(familyId);
@@ -555,11 +689,12 @@ export class SuspensionReleaseService {
 
     return await firestoreDb.runTransaction(async (txn) => {
       // ALL READS FIRST
-      const [famSnap, memSnap, ftSnap, idxSnap] = await Promise.all([
+      const [famSnap, memSnap, ftSnap, idxSnap, confSnap] = await Promise.all([
         txn.get(familyRef),
         txn.get(membershipRef),
         txn.get(familyRef.collection('familyTasks')),
-        txn.get(familyRef.collection('routineIndex'))
+        txn.get(familyRef.collection('routineIndex')),
+        txn.get(familyRef.collection('routineIndexConflicts'))
       ]);
 
       if (!famSnap.exists) {
@@ -577,29 +712,45 @@ export class SuspensionReleaseService {
         );
       }
 
+      // G2-HF1 (BLOCO A): Validação transacional estrita da versão de consistência
       const currentVersion =
         typeof famData.consistencyVersion === 'number' ? famData.consistencyVersion : 1;
-      if (
-        expectedConsistencyVersion !== undefined &&
-        currentVersion !== expectedConsistencyVersion
-      ) {
+      if (currentVersion !== expectedConsistencyVersion) {
         throw new SuspensionReleaseError(
           'CONCURRENCY_CONFLICT',
           `Conflito de concorrência na reconciliação: consistencyVersion esperada=${expectedConsistencyVersion}, atual=${currentVersion}.`
         );
       }
 
+      if (onAfterReadsHook) {
+        await onAfterReadsHook();
+      }
+
+      const tasks = ftSnap.docs.map(d => ({ id: d.id, ...(d.data() as Record<string, any>) }));
+      const indexes = idxSnap.docs.map(d => ({ id: d.id, ...(d.data() as Record<string, any>) }));
+      const conflicts = confSnap.docs.map(d => ({ id: d.id, ...(d.data() as Record<string, any>) }));
+
+      // G2-HF1 (BLOCO A.6): Verifica digest determinístico para detectar mutações diretas em subcoleções
+      // mesmo quando consistencyVersion não foi incrementada por cliente/ferramenta externa.
+      const serverAuditStateHash = this.computeAuditStateHash(tasks, indexes, conflicts);
+      if (serverAuditStateHash !== expectedAuditStateHash) {
+        throw new SuspensionReleaseError(
+          'CONCURRENCY_CONFLICT',
+          'Conflito de concorrência na reconciliação: o estado de familyTasks/routineIndex/routineIndexConflicts divergiu do plano aprovado.'
+        );
+      }
+
       const taskMap = new Map<string, Record<string, any> & { id: string }>();
-      for (const d of ftSnap.docs) {
-        taskMap.set(d.id, { id: d.id, ...(d.data() as Record<string, any>) });
+      for (const d of tasks) {
+        taskMap.set(d.id, d);
       }
 
       const indexMap = new Map<string, Record<string, any>>();
-      for (const d of idxSnap.docs) {
-        indexMap.set(d.id, d.data() as Record<string, any>);
+      for (const d of indexes) {
+        indexMap.set(d.id, d);
       }
 
-      const tasksBeingDeactivated = new Set<string>(actions.tasksToDeactivate || []);
+      const tasksBeingDeactivated = seenTaskDeactivations;
       const nowIso = new Date().toISOString();
 
       const writesToApply: Array<() => void> = [];
@@ -613,12 +764,35 @@ export class SuspensionReleaseService {
             `Reconciliação rejeitada: FamilyTask '${taskId}' não encontrada.`
           );
         }
+        const taskFamilyId = existingTask.familyId || existingTask.family_id;
+        if (taskFamilyId && taskFamilyId !== familyId) {
+          throw new SuspensionReleaseError(
+            'FAILED_PRECONDITION',
+            `Reconciliação rejeitada: FamilyTask '${taskId}' pertence a outra família.`
+          );
+        }
         if (existingTask.active !== true) {
           throw new SuspensionReleaseError(
             'FAILED_PRECONDITION',
             `Reconciliação rejeitada: FamilyTask '${taskId}' já está inativa.`
           );
         }
+
+        // BLOCO D: Não permitir desativar tarefa deixando índice ACTIVE apontando para ela sem arquivamento/atualização no mesmo lote
+        for (const [idxKey, idxData] of indexMap.entries()) {
+          if (idxData.canonicalRoutineId === taskId && idxData.status === 'ACTIVE') {
+            const archivedInBatch = seenArchiveKeys.has(idxKey);
+            const updatedInBatch = seenCreateOrUpdateKeys.get(idxKey);
+            const updatedToArchived = updatedInBatch?.status === 'ARCHIVED';
+            if (!archivedInBatch && !updatedToArchived) {
+              throw new SuspensionReleaseError(
+                'FAILED_PRECONDITION',
+                `Reconciliação rejeitada: FamilyTask '${taskId}' possui routineIndex ACTIVE '${idxKey}' que também precisa ser arquivado no mesmo lote.`
+              );
+            }
+          }
+        }
+
         const taskRef = familyRef.collection('familyTasks').doc(taskId);
         writesToApply.push(() => {
           txn.update(taskRef, { active: false, updatedAt: nowIso });
@@ -634,6 +808,12 @@ export class SuspensionReleaseService {
             `Reconciliação rejeitada: routineIndex '${idxKey}' não encontrado.`
           );
         }
+        if (existingIdx.status === 'ARCHIVED') {
+          throw new SuspensionReleaseError(
+            'FAILED_PRECONDITION',
+            `Reconciliação rejeitada: routineIndex '${idxKey}' já está ARCHIVED.`
+          );
+        }
         const linkedTask = taskMap.get(String(existingIdx.canonicalRoutineId || ''));
         const isLinkedTaskActive =
           Boolean(linkedTask && linkedTask.active === true) &&
@@ -644,54 +824,14 @@ export class SuspensionReleaseService {
             `Reconciliação rejeitada: não é permitido arquivar routineIndex '${idxKey}' vinculado à FamilyTask ativa '${existingIdx.canonicalRoutineId}'.`
           );
         }
-        if (existingIdx.status !== 'ARCHIVED') {
-          const idxRef = familyRef.collection('routineIndex').doc(idxKey);
-          writesToApply.push(() => {
-            txn.update(idxRef, { status: 'ARCHIVED', updatedAt: nowIso });
-          });
-        }
+        const idxRef = familyRef.collection('routineIndex').doc(idxKey);
+        writesToApply.push(() => {
+          txn.update(idxRef, { status: 'ARCHIVED', updatedAt: nowIso });
+        });
       }
 
       // 3. Validar e preparar criação/atualização estrita de routineIndex para FamilyTask pré-existente
-      const allowedIndexInputKeys = new Set([
-        'taskMasterId',
-        'roomId',
-        'canonicalRoutineId',
-        'status',
-        'createdAt',
-        'updatedAt',
-        'lastOperationId',
-        'lastOperationType'
-      ]);
       for (const idxDoc of actions.indexesToCreateOrUpdate || []) {
-        if (!idxDoc || typeof idxDoc !== 'object' || Array.isArray(idxDoc)) {
-          throw new SuspensionReleaseError(
-            'INVALID_ARGUMENT',
-            'Reconciliação rejeitada: payload inválido em indexesToCreateOrUpdate.'
-          );
-        }
-        for (const k of Object.keys(idxDoc)) {
-          if (!allowedIndexInputKeys.has(k)) {
-            throw new SuspensionReleaseError(
-              'INVALID_ARGUMENT',
-              `Reconciliação rejeitada: campo não permitido '${k}' em indexesToCreateOrUpdate.`
-            );
-          }
-        }
-        if (
-          (idxDoc.status !== 'ACTIVE' && idxDoc.status !== 'ARCHIVED') ||
-          (idxDoc.lastOperationType !== undefined && typeof idxDoc.lastOperationType !== 'string')
-        ) {
-          throw new SuspensionReleaseError(
-            'INVALID_ARGUMENT',
-            'Reconciliação rejeitada: payload inválido em indexesToCreateOrUpdate.'
-          );
-        }
-        this.assertSafeIdentifier(idxDoc.taskMasterId, 'taskMasterId', 128);
-        this.assertSafeIdentifier(idxDoc.roomId, 'roomId', 128);
-        this.assertSafeIdentifier(idxDoc.canonicalRoutineId, 'canonicalRoutineId', 128);
-        this.assertSafeIdentifier(idxDoc.lastOperationId, 'lastOperationId', 128);
-
         const linkedTask = taskMap.get(idxDoc.canonicalRoutineId);
         if (!linkedTask) {
           throw new SuspensionReleaseError(
@@ -700,12 +840,20 @@ export class SuspensionReleaseService {
           );
         }
 
+        const taskFamilyId = linkedTask.familyId || linkedTask.family_id;
+        if (taskFamilyId && taskFamilyId !== familyId) {
+          throw new SuspensionReleaseError(
+            'FAILED_PRECONDITION',
+            `Reconciliação rejeitada: FamilyTask '${idxDoc.canonicalRoutineId}' pertence a outra família.`
+          );
+        }
+
         const tMaster = linkedTask.taskMasterId || linkedTask.task_master_id;
         const tRoom = linkedTask.roomId || linkedTask.room_id;
-        if ((tMaster && tMaster !== idxDoc.taskMasterId) || (tRoom && tRoom !== idxDoc.roomId)) {
+        if (!tMaster || !tRoom || tMaster !== idxDoc.taskMasterId || tRoom !== idxDoc.roomId) {
           throw new SuspensionReleaseError(
             'INVALID_ARGUMENT',
-            `Reconciliação rejeitada: taskMasterId/roomId divergentes da FamilyTask '${idxDoc.canonicalRoutineId}'.`
+            `Reconciliação rejeitada: taskMasterId/roomId divergentes ou ausentes na FamilyTask '${idxDoc.canonicalRoutineId}'.`
           );
         }
 
@@ -762,7 +910,8 @@ export class SuspensionReleaseService {
       return {
         reconciledCount: writesToApply.length,
         previousConsistencyVersion: previousVersion,
-        newConsistencyVersion: newVersion
+        newConsistencyVersion: newVersion,
+        auditStateHash: serverAuditStateHash
       };
     });
   }

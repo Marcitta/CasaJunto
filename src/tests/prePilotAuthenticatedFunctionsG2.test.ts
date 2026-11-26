@@ -234,6 +234,7 @@ export async function runPrePilotAuthenticatedFunctionsG2Tests(): Promise<{
           active: true
         });
 
+        const preRecState = await RoutineConsistencyChecker.fetchServerConsistencyState(s.db, famId);
         const recRes = await RoutineConsistencyChecker.reconcileFamilyRoutinesWhileSuspended(
           s.db,
           famId,
@@ -250,7 +251,11 @@ export async function runPrePilotAuthenticatedFunctionsG2Tests(): Promise<{
               }
             ]
           },
-          { serverReconciliationExecutor: s.executors.reconciliationExecutor }
+          {
+            expectedConsistencyVersion: preRecState.consistencyVersion,
+            expectedAuditStateHash: preRecState.auditStateHash,
+            serverReconciliationExecutor: s.executors.reconciliationExecutor
+          }
         );
 
         const relRes = await RoutineConsistencyChecker.executeSuspensionRelease(
@@ -317,11 +322,16 @@ export async function runPrePilotAuthenticatedFunctionsG2Tests(): Promise<{
 
         let recErrCode = '';
         try {
+          const preRec2 = await RoutineConsistencyChecker.fetchServerConsistencyState(s.db, famId);
           await RoutineConsistencyChecker.reconcileFamilyRoutinesWhileSuspended(
             s.db,
             famId,
             { indexesToArchive: ['tm_orph___sala'] },
-            { serverReconciliationExecutor: s.executors.reconciliationExecutor }
+            {
+              expectedConsistencyVersion: preRec2.consistencyVersion,
+              expectedAuditStateHash: preRec2.auditStateHash,
+              serverReconciliationExecutor: s.executors.reconciliationExecutor
+            }
           );
         } catch (e: any) {
           recErrCode = e?.code || '';
@@ -758,7 +768,12 @@ export async function runPrePilotAuthenticatedFunctionsG2Tests(): Promise<{
         }
         const resRec = await rawCallablePost(
           RECONCILE_FAMILY_ROUTINES_FN,
-          { familyId: '../bad', actions: { tasksToDeactivate: ['t1'] } },
+          {
+            familyId: '../bad',
+            expectedConsistencyVersion: 1,
+            expectedAuditStateHash: validHash,
+            actions: { tasksToDeactivate: ['t1'] }
+          },
           `Bearer ${s.idToken}`
         );
         if (resRec.status !== 400 || resRec.body?.error?.status !== 'INVALID_ARGUMENT') {
@@ -1039,11 +1054,16 @@ export async function runPrePilotAuthenticatedFunctionsG2Tests(): Promise<{
 
         let code = '';
         try {
+          const preRec17 = await RoutineConsistencyChecker.fetchServerConsistencyState(s.db, famId);
           await RoutineConsistencyChecker.reconcileFamilyRoutinesWhileSuspended(
             s.db,
             famId,
             { tasksToDeactivate: ['ft_17'] },
-            { serverReconciliationExecutor: s.executors.reconciliationExecutor }
+            {
+              expectedConsistencyVersion: preRec17.consistencyVersion,
+              expectedAuditStateHash: preRec17.auditStateHash,
+              serverReconciliationExecutor: s.executors.reconciliationExecutor
+            }
           );
         } catch (e: any) {
           code = e?.code || '';
@@ -1220,11 +1240,16 @@ export async function runPrePilotAuthenticatedFunctionsG2Tests(): Promise<{
 
         let recErr: any = null;
         try {
+          const preRec20 = await RoutineConsistencyChecker.fetchServerConsistencyState(sDead.db, famId);
           await RoutineConsistencyChecker.reconcileFamilyRoutinesWhileSuspended(
             sDead.db,
             famId,
             { tasksToDeactivate: ['any_task'] },
-            { serverReconciliationExecutor: sDead.executors.reconciliationExecutor }
+            {
+              expectedConsistencyVersion: preRec20.consistencyVersion,
+              expectedAuditStateHash: preRec20.auditStateHash,
+              serverReconciliationExecutor: sDead.executors.reconciliationExecutor
+            }
           );
         } catch (e) {
           recErr = e;
@@ -1288,6 +1313,7 @@ export async function runPrePilotAuthenticatedFunctionsG2Tests(): Promise<{
           completed_at: '2026-11-18T12:00:00Z'
         });
 
+        const preRec21 = await RoutineConsistencyChecker.fetchServerConsistencyState(s.db, famId);
         await RoutineConsistencyChecker.reconcileFamilyRoutinesWhileSuspended(
           s.db,
           famId,
@@ -1304,7 +1330,11 @@ export async function runPrePilotAuthenticatedFunctionsG2Tests(): Promise<{
               }
             ]
           },
-          { serverReconciliationExecutor: s.executors.reconciliationExecutor }
+          {
+            expectedConsistencyVersion: preRec21.consistencyVersion,
+            expectedAuditStateHash: preRec21.auditStateHash,
+            serverReconciliationExecutor: s.executors.reconciliationExecutor
+          }
         );
 
         await RoutineConsistencyChecker.executeSuspensionRelease(s.db, famId, s.uid, {

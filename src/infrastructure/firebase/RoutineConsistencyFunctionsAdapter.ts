@@ -64,6 +64,8 @@ interface ReleaseCallableResponsePayload {
 
 interface ReconcileCallableRequestPayload {
   familyId: string;
+  expectedConsistencyVersion: number;
+  expectedAuditStateHash: string;
   actions: {
     indexesToArchive?: string[];
     indexesToCreateOrUpdate?: RoutineIndexDoc[];
@@ -75,6 +77,7 @@ interface ReconcileCallableResponsePayload {
   reconciledCount: number;
   previousConsistencyVersion: number;
   newConsistencyVersion: number;
+  auditStateHash?: string;
 }
 
 export function normalizeRoutineConsistencyCallableError(
@@ -150,9 +153,17 @@ export function normalizeRoutineConsistencyCallableError(
     );
   }
 
+  if (rawCode === 'functions/deadline-exceeded' || rawCode === 'functions/unavailable') {
+    return new RoutineConsistencyTransportError(
+      'BACKEND_UNAVAILABLE',
+      'Tempo esgotado ou serviço indisponível (rollback NÃO assumido). Releia o estado autoritativo no servidor via fetchServerConsistencyState antes de tentar novamente.',
+      rawCode
+    );
+  }
+
   return new RoutineConsistencyTransportError(
     'BACKEND_UNAVAILABLE',
-    `Serviço confiável de consistência indisponível (fail-closed, sem fallback local): ${rawMessage || 'endpoint inacessível'}`,
+    `Serviço confiável de consistência indisponível (fail-closed, sem fallback local; releia o estado no servidor antes de retentar): ${rawMessage || 'endpoint inacessível'}`,
     rawCode || 'unavailable'
   );
 }
@@ -258,6 +269,25 @@ export function createRoutineConsistencyFunctionsExecutors(deps: {
     if (!params?.familyId || typeof params.familyId !== 'string' || params.familyId.trim() === '') {
       throw new RoutineConsistencyTransportError('INVALID_ARGUMENT', 'familyId inválido.');
     }
+    if (
+      typeof params.expectedConsistencyVersion !== 'number' ||
+      !Number.isInteger(params.expectedConsistencyVersion) ||
+      params.expectedConsistencyVersion < 1
+    ) {
+      throw new RoutineConsistencyTransportError(
+        'INVALID_ARGUMENT',
+        'expectedConsistencyVersion obrigatório e deve ser inteiro >= 1.'
+      );
+    }
+    if (
+      typeof params.expectedAuditStateHash !== 'string' ||
+      !/^[a-f0-9]{64}$/.test(params.expectedAuditStateHash)
+    ) {
+      throw new RoutineConsistencyTransportError(
+        'INVALID_ARGUMENT',
+        'expectedAuditStateHash obrigatório em formato SHA-256 hex válido.'
+      );
+    }
     if (!params.actions || typeof params.actions !== 'object' || Array.isArray(params.actions)) {
       throw new RoutineConsistencyTransportError(
         'INVALID_ARGUMENT',
@@ -267,6 +297,8 @@ export function createRoutineConsistencyFunctionsExecutors(deps: {
 
     const wirePayload: ReconcileCallableRequestPayload = {
       familyId: params.familyId,
+      expectedConsistencyVersion: params.expectedConsistencyVersion,
+      expectedAuditStateHash: params.expectedAuditStateHash,
       actions: params.actions
     };
 
@@ -291,7 +323,8 @@ export function createRoutineConsistencyFunctionsExecutors(deps: {
 
       return {
         reconciledCount: data.reconciledCount,
-        newConsistencyVersion: data.newConsistencyVersion
+        newConsistencyVersion: data.newConsistencyVersion,
+        auditStateHash: data.auditStateHash
       };
     } catch (err) {
       throw normalizeRoutineConsistencyCallableError(err);

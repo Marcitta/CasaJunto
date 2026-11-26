@@ -88,6 +88,7 @@ import { runTaskMultiRoomControlledIntegrationB2BTests } from './taskMultiRoomCo
 import { runTaskMultiRoomGateSecurityCoexistenceB2CTests } from './taskMultiRoomGateSecurityCoexistenceB2C.test';
 import { runPrePilotProductionRulesParityG1Tests } from './prePilotProductionRulesParityG1.test';
 import { runPrePilotAuthenticatedFunctionsG2Tests } from './prePilotAuthenticatedFunctionsG2.test';
+import { runPrePilotConcurrencyRevocationG2Hf1Tests } from './prePilotConcurrencyRevocationG2Hf1.test';
 
 console.log('================================================================');
 console.log('CASA JUNTO — SUÍTE INTEGRADA COMPLETA DE REGRESSÃO');
@@ -1345,6 +1346,30 @@ if (g2Suite.status === 'BLOCKED') {
   console.log('[⚠ BLOCKED] 22 cenários Pre-Pilot G2 bloqueados por indisponibilidade dos emuladores Auth/Firestore/Functions.');
 }
 for (const s of g2Suite.scenarios) {
+  if (s.status === 'PASS') {
+    totalTests++;
+    totalPassed++;
+    console.log(`[✓ PASS] ${s.id}: ${s.name}`);
+  } else if (s.status === 'BLOCKED') {
+    totalBlocked++;
+    console.log(`[⚠ BLOCKED] ${s.id}: ${s.name} - ${s.details || ''}`);
+  } else {
+    totalTests++;
+    totalFailed++;
+    console.log(`[✗ FAIL] ${s.id}: ${s.name} - ${s.details || ''}`);
+  }
+}
+
+// 91. CASA JUNTO — B.5.5-PRE-PILOT-G2-HF1: CONCORRÊNCIA NA RECONCILIAÇÃO, REPLAY E REVOGAÇÃO DE TOKENS (13 CENÁRIOS: G2-HF1-01..G2-HF1-13)
+console.log('\n--- GRUPO 91: PRE-PILOT-G2-HF1 — CONCORRÊNCIA, REPLAY E REVOGAÇÃO DE TOKENS (13 CENÁRIOS: G2-HF1-01..G2-HF1-13) ---');
+const g2Hf1Suite = await runPrePilotConcurrencyRevocationG2Hf1Tests();
+console.log(`PRE-PILOT G2-HF1 STATUS: ${g2Hf1Suite.status}`);
+console.log(`PRE-PILOT G2-HF1 DIAGNOSTIC: ${g2Hf1Suite.summary}`);
+if (g2Hf1Suite.status === 'BLOCKED') {
+  totalBlocked += 13;
+  console.log('[⚠ BLOCKED] 13 cenários Pre-Pilot G2-HF1 bloqueados por indisponibilidade dos emuladores Auth/Firestore/Functions.');
+}
+for (const s of g2Hf1Suite.scenarios) {
   if (s.status === 'PASS') {
     totalTests++;
     totalPassed++;

@@ -39,7 +39,7 @@ export async function runRoutineConsistencyCallablesTests(): Promise<{
   const validHash = 'a'.repeat(64);
   const fakeAuthValid = (uid: string, expOffsetSec = 3600, disabled = false) =>
     ({
-      verifyIdToken: async (token: string) => {
+      verifyIdToken: async (token: string, _checkRevoked?: boolean) => {
         if (token !== 'valid-token') throw new Error('invalid token');
         return { uid, exp: Math.floor(Date.now() / 1000) + expOffsetSec };
       },
@@ -91,7 +91,12 @@ export async function runRoutineConsistencyCallablesTests(): Promise<{
       await handleReconcileFamilyRoutines(
         {
           auth: { uid: 'u1', token: { uid: 'u1' }, rawToken: 'valid-token' },
-          data: { familyId: 'fam1', actions: { tasksToDeactivate: ['t1'] } },
+          data: {
+            familyId: 'fam1',
+            expectedConsistencyVersion: 1,
+            expectedAuditStateHash: validHash,
+            actions: { tasksToDeactivate: ['t1'] }
+          },
           acceptsStreaming: false,
           rawRequest: { headers: { authorization: 'Bearer valid-token' } }
         } as any,
@@ -166,11 +171,16 @@ export async function runRoutineConsistencyCallablesTests(): Promise<{
     }
   });
 
-  await record('CF-06', 'rejeita reconciliação vazia ou com chave desconhecida antes de tocar no banco', async () => {
+  await record('CF-06', 'rejeita reconciliação vazia, sem versão/hash obrigatórios ou com chave desconhecida antes de tocar no banco', async () => {
     const invalidReconcile = [
-      { familyId: 'fam1', actions: {} },
-      { familyId: 'fam1', actions: { routineSuspended: false } },
-      { familyId: 'fam1', actions: { tasksToDeactivate: ['t1'] }, callerUid: 'admin_spoof' }
+      { familyId: 'fam1', expectedConsistencyVersion: 1, expectedAuditStateHash: validHash, actions: {} },
+      { familyId: 'fam1', expectedConsistencyVersion: 1, expectedAuditStateHash: validHash, actions: { routineSuspended: false } },
+      { familyId: 'fam1', expectedConsistencyVersion: 1, expectedAuditStateHash: validHash, actions: { tasksToDeactivate: ['t1'] }, callerUid: 'admin_spoof' },
+      { familyId: 'fam1', expectedAuditStateHash: validHash, actions: { tasksToDeactivate: ['t1'] } },
+      { familyId: 'fam1', expectedConsistencyVersion: 0, expectedAuditStateHash: validHash, actions: { tasksToDeactivate: ['t1'] } },
+      { familyId: 'fam1', expectedConsistencyVersion: 1.5, expectedAuditStateHash: validHash, actions: { tasksToDeactivate: ['t1'] } },
+      { familyId: 'fam1', expectedConsistencyVersion: 1, actions: { tasksToDeactivate: ['t1'] } },
+      { familyId: 'fam1', expectedConsistencyVersion: 1, expectedAuditStateHash: 'bad-hash', actions: { tasksToDeactivate: ['t1'] } }
     ];
 
     for (const payload of invalidReconcile) {
@@ -218,6 +228,158 @@ export async function runRoutineConsistencyCallablesTests(): Promise<{
     const internalMapped = mapDomainErrorToHttpsError(new Error('secret internal stack'));
     if (internalMapped.code !== 'internal' || internalMapped.message.includes('secret')) {
       throw new Error('Erro interno não foi sanitizado corretamente');
+    }
+  });
+
+  await record('CF-08', 'verifica revogação explicitamente com checkRevoked=true em ambas as Callables', async () => {
+    const checkRevokedCalls: boolean[] = [];
+    const revokedAuth = {
+      verifyIdToken: async (_token: string, checkRevoked?: boolean) => {
+        checkRevokedCalls.push(Boolean(checkRevoked));
+        const err: any = new Error('Token revoked');
+        err.code = 'auth/id-token-revoked';
+        throw err;
+      },
+      getUser: async (u: string) => ({ uid: u, disabled: false })
+    } as any;
+
+    let relCode = '';
+    try {
+      await handleReleaseFamilyRoutineSuspension(
+        {
+          auth: { uid: 'u1', token: { uid: 'u1' }, rawToken: 'valid-token' },
+          data: { familyId: 'fam1', expectedConsistencyVersion: 1, expectedAuditStateHash: validHash },
+          acceptsStreaming: false,
+          rawRequest: { headers: { authorization: 'Bearer valid-token' } }
+        } as any,
+        { auth: revokedAuth, firestoreDb: {} as any }
+      );
+    } catch (e: any) {
+      relCode = e?.code || '';
+    }
+
+    let recCode = '';
+    try {
+      await handleReconcileFamilyRoutines(
+        {
+          auth: { uid: 'u1', token: { uid: 'u1' }, rawToken: 'valid-token' },
+          data: {
+            familyId: 'fam1',
+            expectedConsistencyVersion: 1,
+            expectedAuditStateHash: validHash,
+            actions: { tasksToDeactivate: ['t1'] }
+          },
+          acceptsStreaming: false,
+          rawRequest: { headers: { authorization: 'Bearer valid-token' } }
+        } as any,
+        { auth: revokedAuth, firestoreDb: {} as any }
+      );
+    } catch (e: any) {
+      recCode = e?.code || '';
+    }
+
+    if (
+      checkRevokedCalls.length !== 2 ||
+      checkRevokedCalls.some(v => v !== true) ||
+      relCode !== 'unauthenticated' ||
+      recCode !== 'unauthenticated'
+    ) {
+      throw new Error(
+        `Revogação não verificada corretamente: calls=${JSON.stringify(checkRevokedCalls)}, rel=${relCode}, rec=${recCode}`
+      );
+    }
+  });
+
+  await record('CF-09', 'rejeita usuário excluído/inexistente no Auth (getUser falha) com unauthenticated', async () => {
+    const missingUserAuth = {
+      verifyIdToken: async () => ({ uid: 'deleted_u', exp: Math.floor(Date.now() / 1000) + 3600 }),
+      getUser: async () => {
+        const err: any = new Error('user not found');
+        err.code = 'auth/user-not-found';
+        throw err;
+      }
+    } as any;
+
+    let code = '';
+    try {
+      await handleReconcileFamilyRoutines(
+        {
+          auth: { uid: 'deleted_u', token: { uid: 'deleted_u' }, rawToken: 'valid-token' },
+          data: {
+            familyId: 'fam1',
+            expectedConsistencyVersion: 1,
+            expectedAuditStateHash: validHash,
+            actions: { tasksToDeactivate: ['t1'] }
+          },
+          acceptsStreaming: false,
+          rawRequest: { headers: { authorization: 'Bearer valid-token' } }
+        } as any,
+        { auth: missingUserAuth, firestoreDb: {} as any }
+      );
+    } catch (e: any) {
+      code = e?.code || '';
+    }
+    if (code !== 'unauthenticated') {
+      throw new Error(`Usuário removido deveria retornar unauthenticated, obteve '${code}'`);
+    }
+  });
+
+  await record('CF-10', 'rejeita ações duplicadas e contraditórias em handleReconcileFamilyRoutines com invalid-argument', async () => {
+    const contradictoryPayloads = [
+      {
+        familyId: 'fam1',
+        expectedConsistencyVersion: 1,
+        expectedAuditStateHash: validHash,
+        actions: { tasksToDeactivate: ['ft_1', 'ft_1'] }
+      },
+      {
+        familyId: 'fam1',
+        expectedConsistencyVersion: 1,
+        expectedAuditStateHash: validHash,
+        actions: { indexesToArchive: ['tm_1___sala', 'tm_1___sala'] }
+      },
+      {
+        familyId: 'fam1',
+        expectedConsistencyVersion: 1,
+        expectedAuditStateHash: validHash,
+        actions: {
+          indexesToCreateOrUpdate: [
+            { taskMasterId: 'tm_1', roomId: 'sala', canonicalRoutineId: 'ft_1', status: 'ACTIVE', lastOperationId: 'op1' },
+            { taskMasterId: 'tm_1', roomId: 'sala', canonicalRoutineId: 'ft_2', status: 'ACTIVE', lastOperationId: 'op2' }
+          ]
+        }
+      },
+      {
+        familyId: 'fam1',
+        expectedConsistencyVersion: 1,
+        expectedAuditStateHash: validHash,
+        actions: {
+          indexesToArchive: ['tm_1___sala'],
+          indexesToCreateOrUpdate: [
+            { taskMasterId: 'tm_1', roomId: 'sala', canonicalRoutineId: 'ft_1', status: 'ACTIVE', lastOperationId: 'op1' }
+          ]
+        }
+      }
+    ];
+
+    for (const payload of contradictoryPayloads) {
+      let code = '';
+      try {
+        await handleReconcileFamilyRoutines(
+          {
+            auth: { uid: 'u1', token: { uid: 'u1' }, rawToken: 'valid-token' },
+            data: payload,
+            acceptsStreaming: false,
+            rawRequest: { headers: { authorization: 'Bearer valid-token' } }
+          } as any,
+          { auth: fakeAuthValid('u1'), firestoreDb: {} as any }
+        );
+      } catch (e: any) {
+        code = e?.code || '';
+      }
+      if (code !== 'invalid-argument') {
+        throw new Error(`Lote contraditório/duplicado não retornou invalid-argument: obteve '${code}'`);
+      }
     }
   });
 
