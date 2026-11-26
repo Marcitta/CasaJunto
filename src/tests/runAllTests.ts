@@ -87,6 +87,7 @@ import { runTaskMultiRoomEmulatorBlocoDB2Tests } from './taskMultiRoomEmulatorBl
 import { runTaskMultiRoomControlledIntegrationB2BTests } from './taskMultiRoomControlledIntegrationB2B.test';
 import { runTaskMultiRoomGateSecurityCoexistenceB2CTests } from './taskMultiRoomGateSecurityCoexistenceB2C.test';
 import { runPrePilotProductionRulesParityG1Tests } from './prePilotProductionRulesParityG1.test';
+import { runPrePilotAuthenticatedFunctionsG2Tests } from './prePilotAuthenticatedFunctionsG2.test';
 
 console.log('================================================================');
 console.log('CASA JUNTO — SUÍTE INTEGRADA COMPLETA DE REGRESSÃO');
@@ -1320,6 +1321,30 @@ if (g1Suite.status === 'BLOCKED') {
   console.log('[⚠ BLOCKED] 24 cenários Pre-Pilot G1 + G1-HF1 bloqueados por indisponibilidade do Firebase Emulator.');
 }
 for (const s of g1Suite.scenarios) {
+  if (s.status === 'PASS') {
+    totalTests++;
+    totalPassed++;
+    console.log(`[✓ PASS] ${s.id}: ${s.name}`);
+  } else if (s.status === 'BLOCKED') {
+    totalBlocked++;
+    console.log(`[⚠ BLOCKED] ${s.id}: ${s.name} - ${s.details || ''}`);
+  } else {
+    totalTests++;
+    totalFailed++;
+    console.log(`[✗ FAIL] ${s.id}: ${s.name} - ${s.details || ''}`);
+  }
+}
+
+// 90. CASA JUNTO — B.5.5-PRE-PILOT-G2: INTEGRAÇÃO AUTENTICADA DAS CLOUD FUNCTIONS (22 CENÁRIOS: G2-01..G2-22)
+console.log('\n--- GRUPO 90: PRE-PILOT-G2 — INTEGRAÇÃO AUTENTICADA CLOUD FUNCTIONS CALLABLE (22 CENÁRIOS: G2-01..G2-22) ---');
+const g2Suite = await runPrePilotAuthenticatedFunctionsG2Tests();
+console.log(`PRE-PILOT G2 STATUS: ${g2Suite.status}`);
+console.log(`PRE-PILOT G2 DIAGNOSTIC: ${g2Suite.summary}`);
+if (g2Suite.status === 'BLOCKED') {
+  totalBlocked += 22;
+  console.log('[⚠ BLOCKED] 22 cenários Pre-Pilot G2 bloqueados por indisponibilidade dos emuladores Auth/Firestore/Functions.');
+}
+for (const s of g2Suite.scenarios) {
   if (s.status === 'PASS') {
     totalTests++;
     totalPassed++;

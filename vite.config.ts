@@ -38,6 +38,7 @@ export default defineConfig({
       'firebase/app',
       'firebase/auth',
       'firebase/firestore',
+      'firebase/functions',
       'firebase/messaging',
       'canvas-confetti'
     ],

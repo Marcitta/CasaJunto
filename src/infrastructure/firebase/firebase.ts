@@ -5,7 +5,8 @@
 
 import { initializeApp, getApps, getApp } from 'firebase/app';
 import { getAuth, GoogleAuthProvider } from 'firebase/auth';
-import { getFirestore, initializeFirestore } from 'firebase/firestore';
+import { getFirestore } from 'firebase/firestore';
+import { getFunctions } from 'firebase/functions';
 import firebaseConfig from '../../../firebase-applet-config.json';
 
 const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
@@ -18,6 +19,9 @@ export const googleAuthProvider = new GoogleAuthProvider();
 export const db = firebaseConfig.firestoreDatabaseId && firebaseConfig.firestoreDatabaseId !== '(default)'
   ? getFirestore(app, firebaseConfig.firestoreDatabaseId)
   : getFirestore(app);
+
+// Inicialização do Cloud Functions client (mesma região us-central1 do backend)
+export const functions = getFunctions(app, 'us-central1');
 
 export { app };
 export { getFirebaseMessaging } from './firebaseConfig';

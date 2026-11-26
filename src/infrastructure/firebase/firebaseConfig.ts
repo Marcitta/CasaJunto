@@ -1,6 +1,7 @@
 import { initializeApp, getApps, getApp } from 'firebase/app';
 import { getAuth, GoogleAuthProvider } from 'firebase/auth';
 import { getFirestore } from 'firebase/firestore';
+import { getFunctions, Functions } from 'firebase/functions';
 import { getMessaging, isSupported, Messaging } from 'firebase/messaging';
 import appletConfig from '../../../firebase-applet-config.json';
 
@@ -22,6 +23,8 @@ const storageBucket = getEnvVar('VITE_FIREBASE_STORAGE_BUCKET') || appletConfig.
 const messagingSenderId = getEnvVar('VITE_FIREBASE_MESSAGING_SENDER_ID') || appletConfig.messagingSenderId || '';
 const appId = getEnvVar('VITE_FIREBASE_APP_ID') || appletConfig.appId || '';
 const databaseId = getEnvVar('VITE_FIREBASE_DATABASE_ID') || appletConfig.firestoreDatabaseId || 'ai-studio-casajunto-a7d5bf10-b348-4406-bdbf-36200cb3f48c';
+
+export const CASAJUNTO_FUNCTIONS_REGION = 'us-central1';
 
 const isConfigured = Boolean(
   rawApiKey &&
@@ -45,6 +48,7 @@ const firebaseConfig = {
 const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
 export const auth = getAuth(app);
 export const db = databaseId && databaseId !== '(default)' ? getFirestore(app, databaseId) : getFirestore(app);
+export const functions: Functions = getFunctions(app, CASAJUNTO_FUNCTIONS_REGION);
 export const googleProvider = new GoogleAuthProvider();
 export const isFirebaseConfigured = isConfigured;
 

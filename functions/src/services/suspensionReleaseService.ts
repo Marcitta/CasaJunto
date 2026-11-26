@@ -93,10 +93,13 @@ export interface ServerReconciliationActions {
   tasksToDeactivate?: string[];
 }
 
+export const MAX_RECONCILIATION_BATCH_SIZE = 200;
+
 export interface ServerReconciliationParams {
   firestoreDb?: Firestore;
   familyId: string;
   callerUid: string;
+  expectedConsistencyVersion?: number;
   actions: ServerReconciliationActions;
 }
 
@@ -241,6 +244,28 @@ export class SuspensionReleaseService {
         'INVALID_ARGUMENT',
         'expectedAuditStateHash obrigatório e deve ser um digest SHA-256 hexadecimal válido de 64 caracteres.'
       );
+    }
+  }
+
+  /**
+   * Valida identificadores de documentos/chaves no servidor contra traversal, espaços, controle e tamanho excessivo.
+   */
+  private static assertSafeIdentifier(
+    value: unknown,
+    fieldName: string,
+    maxLength = 128,
+    errorCode: 'INVALID_ARGUMENT' | 'UNAUTHENTICATED' = 'INVALID_ARGUMENT'
+  ): asserts value is string {
+    if (
+      typeof value !== 'string' ||
+      value.length === 0 ||
+      value.length > maxLength ||
+      value.trim() !== value ||
+      value.includes('/') ||
+      value.includes('..') ||
+      /[\x00-\x1f\x7f\s]/.test(value)
+    ) {
+      throw new SuspensionReleaseError(errorCode, `${fieldName} inválido.`);
     }
   }
 
@@ -456,17 +481,73 @@ export class SuspensionReleaseService {
       firestoreDb = getAdminFirestore(),
       familyId,
       callerUid,
+      expectedConsistencyVersion,
       actions
     } = params;
 
-    if (!familyId || typeof familyId !== 'string' || familyId.trim() === '') {
-      throw new SuspensionReleaseError('INVALID_ARGUMENT', 'familyId inválido.');
+    this.assertSafeIdentifier(familyId, 'familyId', 128, 'INVALID_ARGUMENT');
+    this.assertSafeIdentifier(callerUid, 'callerUid', 128, 'UNAUTHENTICATED');
+
+    if (
+      expectedConsistencyVersion !== undefined &&
+      (typeof expectedConsistencyVersion !== 'number' ||
+        !Number.isInteger(expectedConsistencyVersion) ||
+        expectedConsistencyVersion < 1)
+    ) {
+      throw new SuspensionReleaseError('INVALID_ARGUMENT', 'expectedConsistencyVersion inválido.');
     }
-    if (!callerUid || typeof callerUid !== 'string' || callerUid.trim() === '') {
-      throw new SuspensionReleaseError('UNAUTHENTICATED', 'callerUid autenticado é obrigatório.');
-    }
-    if (!actions || typeof actions !== 'object') {
+
+    if (!actions || typeof actions !== 'object' || Array.isArray(actions)) {
       throw new SuspensionReleaseError('INVALID_ARGUMENT', 'Ações de reconciliação ausentes.');
+    }
+
+    const allowedActionKeys = new Set([
+      'indexesToArchive',
+      'indexesToCreateOrUpdate',
+      'tasksToDeactivate'
+    ]);
+    for (const key of Object.keys(actions)) {
+      if (!allowedActionKeys.has(key)) {
+        throw new SuspensionReleaseError(
+          'INVALID_ARGUMENT',
+          `Campo de ação não permitido na reconciliação: '${key}'.`
+        );
+      }
+    }
+
+    if (actions.tasksToDeactivate !== undefined && !Array.isArray(actions.tasksToDeactivate)) {
+      throw new SuspensionReleaseError('INVALID_ARGUMENT', 'tasksToDeactivate deve ser um array.');
+    }
+    if (actions.indexesToArchive !== undefined && !Array.isArray(actions.indexesToArchive)) {
+      throw new SuspensionReleaseError('INVALID_ARGUMENT', 'indexesToArchive deve ser um array.');
+    }
+    if (
+      actions.indexesToCreateOrUpdate !== undefined &&
+      !Array.isArray(actions.indexesToCreateOrUpdate)
+    ) {
+      throw new SuspensionReleaseError(
+        'INVALID_ARGUMENT',
+        'indexesToCreateOrUpdate deve ser um array.'
+      );
+    }
+
+    const totalRequestedActions =
+      (actions.tasksToDeactivate?.length || 0) +
+      (actions.indexesToArchive?.length || 0) +
+      (actions.indexesToCreateOrUpdate?.length || 0);
+
+    if (totalRequestedActions > MAX_RECONCILIATION_BATCH_SIZE) {
+      throw new SuspensionReleaseError(
+        'INVALID_ARGUMENT',
+        `Limite máximo de operações por reconciliação excedido (${MAX_RECONCILIATION_BATCH_SIZE}).`
+      );
+    }
+
+    for (const taskId of actions.tasksToDeactivate || []) {
+      this.assertSafeIdentifier(taskId, 'tasksToDeactivate[].taskId', 128);
+    }
+    for (const idxKey of actions.indexesToArchive || []) {
+      this.assertSafeIdentifier(idxKey, 'indexesToArchive[].indexKey', 256);
     }
 
     const familyRef = firestoreDb.collection('families').doc(familyId);
@@ -493,6 +574,18 @@ export class SuspensionReleaseService {
         throw new SuspensionReleaseError(
           'FAILED_PRECONDITION',
           'Reconciliação sob suspensão só é permitida com routineSuspended=true.'
+        );
+      }
+
+      const currentVersion =
+        typeof famData.consistencyVersion === 'number' ? famData.consistencyVersion : 1;
+      if (
+        expectedConsistencyVersion !== undefined &&
+        currentVersion !== expectedConsistencyVersion
+      ) {
+        throw new SuspensionReleaseError(
+          'CONCURRENCY_CONFLICT',
+          `Conflito de concorrência na reconciliação: consistencyVersion esperada=${expectedConsistencyVersion}, atual=${currentVersion}.`
         );
       }
 
@@ -560,20 +653,44 @@ export class SuspensionReleaseService {
       }
 
       // 3. Validar e preparar criação/atualização estrita de routineIndex para FamilyTask pré-existente
+      const allowedIndexInputKeys = new Set([
+        'taskMasterId',
+        'roomId',
+        'canonicalRoutineId',
+        'status',
+        'createdAt',
+        'updatedAt',
+        'lastOperationId',
+        'lastOperationType'
+      ]);
       for (const idxDoc of actions.indexesToCreateOrUpdate || []) {
+        if (!idxDoc || typeof idxDoc !== 'object' || Array.isArray(idxDoc)) {
+          throw new SuspensionReleaseError(
+            'INVALID_ARGUMENT',
+            'Reconciliação rejeitada: payload inválido em indexesToCreateOrUpdate.'
+          );
+        }
+        for (const k of Object.keys(idxDoc)) {
+          if (!allowedIndexInputKeys.has(k)) {
+            throw new SuspensionReleaseError(
+              'INVALID_ARGUMENT',
+              `Reconciliação rejeitada: campo não permitido '${k}' em indexesToCreateOrUpdate.`
+            );
+          }
+        }
         if (
-          !idxDoc ||
-          typeof idxDoc.taskMasterId !== 'string' ||
-          typeof idxDoc.roomId !== 'string' ||
-          typeof idxDoc.canonicalRoutineId !== 'string' ||
-          typeof idxDoc.lastOperationId !== 'string' ||
-          (idxDoc.status !== 'ACTIVE' && idxDoc.status !== 'ARCHIVED')
+          (idxDoc.status !== 'ACTIVE' && idxDoc.status !== 'ARCHIVED') ||
+          (idxDoc.lastOperationType !== undefined && typeof idxDoc.lastOperationType !== 'string')
         ) {
           throw new SuspensionReleaseError(
             'INVALID_ARGUMENT',
             'Reconciliação rejeitada: payload inválido em indexesToCreateOrUpdate.'
           );
         }
+        this.assertSafeIdentifier(idxDoc.taskMasterId, 'taskMasterId', 128);
+        this.assertSafeIdentifier(idxDoc.roomId, 'roomId', 128);
+        this.assertSafeIdentifier(idxDoc.canonicalRoutineId, 'canonicalRoutineId', 128);
+        this.assertSafeIdentifier(idxDoc.lastOperationId, 'lastOperationId', 128);
 
         const linkedTask = taskMap.get(idxDoc.canonicalRoutineId);
         if (!linkedTask) {
@@ -666,11 +783,15 @@ export class SuspensionReleaseService {
       onAfterReadsHook
     } = params;
 
-    if (!familyId || typeof familyId !== 'string' || familyId.trim() === '') {
-      throw new SuspensionReleaseError('INVALID_ARGUMENT', 'familyId inválido.');
-    }
-    if (!callerUid || typeof callerUid !== 'string' || callerUid.trim() === '') {
-      throw new SuspensionReleaseError('UNAUTHENTICATED', 'callerUid autenticado é obrigatório.');
+    this.assertSafeIdentifier(familyId, 'familyId', 128, 'INVALID_ARGUMENT');
+    this.assertSafeIdentifier(callerUid, 'callerUid', 128, 'UNAUTHENTICATED');
+    if (
+      expectedConsistencyVersion !== undefined &&
+      (typeof expectedConsistencyVersion !== 'number' ||
+        !Number.isInteger(expectedConsistencyVersion) ||
+        expectedConsistencyVersion < 1)
+    ) {
+      throw new SuspensionReleaseError('INVALID_ARGUMENT', 'expectedConsistencyVersion inválido.');
     }
     this.assertValidExpectedAuditStateHash(expectedAuditStateHash);
 

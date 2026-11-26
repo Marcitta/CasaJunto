@@ -11,6 +11,7 @@
 import { initializeApp, getApps, App } from 'firebase-admin/app';
 import { getFirestore, Firestore } from 'firebase-admin/firestore';
 import { getMessaging, Messaging } from 'firebase-admin/messaging';
+import { getAuth, Auth } from 'firebase-admin/auth';
 
 /**
  * CASAJUNTO_FIRESTORE_DATABASE_ID
@@ -21,6 +22,7 @@ export const CASAJUNTO_FIRESTORE_DATABASE_ID = 'ai-studio-casajunto-a7d5bf10-b34
 let adminApp: App | null = null;
 let firestoreDb: Firestore | null = null;
 let messagingInstance: Messaging | null = null;
+let authInstance: Auth | null = null;
 
 /**
  * Retorna ou inicializa o App do Firebase Admin usando as credenciais do ambiente Google Cloud.
@@ -66,4 +68,15 @@ export function getAdminMessaging(): Messaging {
     messagingInstance = getMessaging(app);
   }
   return messagingInstance;
+}
+
+/**
+ * Retorna a instância de Firebase Auth (Admin SDK).
+ */
+export function getAdminAuth(): Auth {
+  if (!authInstance) {
+    const app = getAdminApp();
+    authInstance = getAuth(app);
+  }
+  return authInstance;
 }

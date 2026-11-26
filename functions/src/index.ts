@@ -15,7 +15,8 @@ export {
   CASAJUNTO_FIRESTORE_DATABASE_ID,
   getAdminApp,
   getAdminFirestore,
-  getAdminMessaging
+  getAdminMessaging,
+  getAdminAuth
 } from './firebaseAdmin';
 
 export {
@@ -45,6 +46,7 @@ export {
 export {
   SuspensionReleaseService,
   SuspensionReleaseError,
+  MAX_RECONCILIATION_BATCH_SIZE,
   ServerConsistencyAuditResult,
   ServerRoutineReleaseAuditRecord,
   ServerSuspensionReleaseParams,
@@ -54,6 +56,16 @@ export {
   ServerReconciliationParams,
   ServerReconciliationResult
 } from './services/suspensionReleaseService';
+
+export {
+  releaseFamilyRoutineSuspension,
+  reconcileFamilyRoutines,
+  handleReleaseFamilyRoutineSuspension,
+  handleReconcileFamilyRoutines,
+  verifyAuthenticatedCallableUid,
+  mapDomainErrorToHttpsError,
+  RoutineConsistencyCallableDeps
+} from './handlers/routineConsistencyCallables';
 
 /**
  * Cloud Function agendada (Scheduler v2).

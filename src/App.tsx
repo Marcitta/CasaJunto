@@ -32,6 +32,7 @@ import { FamilyLoadErrorView } from './components/Auth/FamilyLoadErrorView';
 import { JoinFamilyModal } from './components/Auth/JoinFamilyModal';
 import { DemoBanner } from './components/DemoBanner';
 import { canAccessTab } from './domain/rbac/rolePermissions';
+import { registerDefaultRoutineConsistencyExecutors } from './infrastructure/firebase/RoutineConsistencyFunctionsAdapter';
 
 const AppContent: React.FC = () => {
   const { 
@@ -229,6 +230,10 @@ const AppContent: React.FC = () => {
 };
 
 export default function App() {
+  useEffect(() => {
+    registerDefaultRoutineConsistencyExecutors();
+  }, []);
+
   return (
     <AuthProvider>
       <AppProvider>
