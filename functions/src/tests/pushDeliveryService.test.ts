@@ -9,9 +9,10 @@ import { runNotifications1b2Hf1Tests } from '../../../src/tests/notifications1b2
 import { runNotifications1cHf3Tests } from './notifications1cHf3.test';
 import { runMembershipAuditToolTests } from './membershipAuditTool.test';
 import { runRoutineConsistencyCallablesTests } from './routineConsistencyCallables.test';
+import { runPrePilotRemoteAuditG3ATests } from './prePilotRemoteAuditG3A.test';
 
 async function main() {
-  console.log('--- EXECUTANDO TESTES ISOLADOS DE CLOUD FUNCTIONS (1B.1, 1B.1-HF1, 1B.2, 1B.2-HF1, 1C-HF3, AUDIT-G1, G2-CALLABLES) ---');
+  console.log('--- EXECUTANDO TESTES ISOLADOS DE CLOUD FUNCTIONS (1B.1, 1B.1-HF1, 1B.2, 1B.2-HF1, 1C-HF3, AUDIT-G1, G2-CALLABLES, G3A) ---');
   let failed = 0;
   let total = 0;
   let passed = 0;
@@ -23,7 +24,8 @@ async function main() {
     { name: '1B.2-HF1', fn: runNotifications1b2Hf1Tests },
     { name: '1C-HF3', fn: runNotifications1cHf3Tests },
     { name: 'AUDIT-G1', fn: runMembershipAuditToolTests },
-    { name: 'G2-CALLABLES', fn: runRoutineConsistencyCallablesTests }
+    { name: 'G2-CALLABLES', fn: runRoutineConsistencyCallablesTests },
+    { name: 'PRE-PILOT-G3A', fn: runPrePilotRemoteAuditG3ATests }
   ];
 
   for (const suite of suites) {

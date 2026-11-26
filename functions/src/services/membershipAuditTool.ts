@@ -164,6 +164,37 @@ function asNonEmptyString(val: unknown): string | null {
   return typeof val === 'string' && val.trim().length > 0 ? val.trim() : null;
 }
 
+function asExactNonEmptyString(val: unknown): string | null {
+  return typeof val === 'string' && val.length > 0 ? val : null;
+}
+
+function normalizeRoleSnapshot(val: unknown): 'ADMIN' | 'MEMBER' | 'MISSING' | 'INVALID' {
+  if (val === undefined || val === null || (typeof val === 'string' && val.trim().length === 0)) {
+    return 'MISSING';
+  }
+  if (val === 'ADMIN' || val === 'MEMBER') {
+    return val;
+  }
+  return 'INVALID';
+}
+
+function normalizeStatusSnapshot(val: unknown):
+  | 'ACTIVE'
+  | 'PENDING'
+  | 'INVITED'
+  | 'REVOKED'
+  | 'REMOVED'
+  | 'MISSING'
+  | 'INVALID' {
+  if (val === undefined || val === null || (typeof val === 'string' && val.trim().length === 0)) {
+    return 'MISSING';
+  }
+  if (typeof val === 'string' && KNOWN_VALID_STATUSES.has(val)) {
+    return val as 'ACTIVE' | 'PENDING' | 'INVITED' | 'REVOKED' | 'REMOVED';
+  }
+  return 'INVALID';
+}
+
 function normalizeLoopbackHost(host: string): string {
   const lower = host.trim().toLowerCase();
   if (lower.startsWith('[') && lower.endsWith(']')) {
@@ -224,15 +255,17 @@ export function parseAndValidateLocalEmulatorHost(rawHost: string | undefined): 
 
 /**
  * Avalia estritamente se o documento atende a função hasValidActiveMembership(familyId) das Firestore Rules.
+ * Compara strings exatas (sem .trim()) para garantir 100% de paridade com `== 'ACTIVE'`, `familyId == familyId`,
+ * `userId == request.auth.uid` e `role is string && role.size() > 0` nas Security Rules.
  */
 export function passesStrictMembershipRules(
   docId: string,
   data: Record<string, unknown>
 ): boolean {
-  const familyId = asNonEmptyString(data.familyId);
-  const userId = asNonEmptyString(data.userId);
-  const status = asNonEmptyString(data.status);
-  const role = asNonEmptyString(data.role);
+  const familyId = asExactNonEmptyString(data.familyId);
+  const userId = asExactNonEmptyString(data.userId);
+  const status = asExactNonEmptyString(data.status);
+  const role = asExactNonEmptyString(data.role);
 
   if (!familyId || !userId || status !== 'ACTIVE' || !role) {
     return false;
@@ -247,6 +280,16 @@ export function passesStrictMembershipRules(
   }
 
   return true;
+}
+
+/**
+ * Avalia estritamente se o documento atende a função isAdminOfFamily(familyId) das Firestore Rules.
+ */
+export function passesStrictAdminMembershipRules(
+  docId: string,
+  data: Record<string, unknown>
+): boolean {
+  return passesStrictMembershipRules(docId, data) && data.role === 'ADMIN';
 }
 
 export function validateAuditTargetConfig(config: AuditTargetConfig): {
@@ -512,16 +555,16 @@ export class MembershipAuditTool {
       const data = rec.data || {};
       const categories = new Set<MembershipAnomalyCategory>();
 
-      const familyId = asNonEmptyString(data.familyId);
-      const legacyFamilyId = asNonEmptyString(data.family_id);
+      const familyId = asExactNonEmptyString(data.familyId);
+      const legacyFamilyId = asExactNonEmptyString(data.family_id);
       const effectiveFamilyId = familyId || legacyFamilyId;
 
-      const userId = asNonEmptyString(data.userId);
-      const legacyUserId = asNonEmptyString(data.user_id);
+      const userId = asExactNonEmptyString(data.userId);
+      const legacyUserId = asExactNonEmptyString(data.user_id);
       const effectiveUserId = userId || legacyUserId;
 
-      const role = asNonEmptyString(data.role) || 'MISSING';
-      const status = asNonEmptyString(data.status);
+      const role = asExactNonEmptyString(data.role) || 'MISSING';
+      const status = asExactNonEmptyString(data.status);
       const hasExplicitActiveFalse = 'active' in data && data.active === false;
       const hasInvalidActiveNonBool = 'active' in data && typeof data.active !== 'boolean';
 
@@ -655,8 +698,8 @@ export class MembershipAuditTool {
           docRefHash: `mem_${anonymizeId(rec.docId)}`,
           categories: Array.from(categories),
           wouldBeAllowedUnderStrictRules: strictlyAllowed,
-          roleSnapshot: role,
-          statusSnapshot: status || 'MISSING',
+          roleSnapshot: normalizeRoleSnapshot(data.role),
+          statusSnapshot: normalizeStatusSnapshot(data.status),
           activeFlagSnapshot:
             !('active' in data)
               ? 'ABSENT'
@@ -671,7 +714,7 @@ export class MembershipAuditTool {
     for (const fam of families) {
       for (const mbr of fam.members || []) {
         const mData = mbr.data || {};
-        const mUid = asNonEmptyString(mData.userId) || asNonEmptyString(mData.user_id);
+        const mUid = asExactNonEmptyString(mData.userId) || asExactNonEmptyString(mData.user_id);
         const mActive = 'active' in mData ? mData.active === true : true;
         if (mUid && mActive && !canonicalActivePairSet.has(`${fam.familyId}::${mUid}`)) {
           categoryCounts.FAMILY_MEMBERS_INCOMPATIBILITY++;
@@ -680,7 +723,7 @@ export class MembershipAuditTool {
             docRefHash: `mbr_${anonymizeId(`${fam.familyId}/${mbr.memberId}`)}`,
             categories: ['FAMILY_MEMBERS_INCOMPATIBILITY'],
             wouldBeAllowedUnderStrictRules: false,
-            roleSnapshot: asNonEmptyString(mData.role) || 'MISSING',
+            roleSnapshot: normalizeRoleSnapshot(mData.role),
             statusSnapshot: 'MISSING_CANONICAL_MEMBERSHIP',
             activeFlagSnapshot: String(mActive)
           });

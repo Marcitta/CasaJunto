@@ -89,6 +89,7 @@ import { runTaskMultiRoomGateSecurityCoexistenceB2CTests } from './taskMultiRoom
 import { runPrePilotProductionRulesParityG1Tests } from './prePilotProductionRulesParityG1.test';
 import { runPrePilotAuthenticatedFunctionsG2Tests } from './prePilotAuthenticatedFunctionsG2.test';
 import { runPrePilotConcurrencyRevocationG2Hf1Tests } from './prePilotConcurrencyRevocationG2Hf1.test';
+import { runPrePilotRemoteAuditG3AEmulatorTests } from './prePilotRemoteAuditG3A.test';
 
 console.log('================================================================');
 console.log('CASA JUNTO — SUÍTE INTEGRADA COMPLETA DE REGRESSÃO');
@@ -1370,6 +1371,30 @@ if (g2Hf1Suite.status === 'BLOCKED') {
   console.log('[⚠ BLOCKED] 13 cenários Pre-Pilot G2-HF1 bloqueados por indisponibilidade dos emuladores Auth/Firestore/Functions.');
 }
 for (const s of g2Hf1Suite.scenarios) {
+  if (s.status === 'PASS') {
+    totalTests++;
+    totalPassed++;
+    console.log(`[✓ PASS] ${s.id}: ${s.name}`);
+  } else if (s.status === 'BLOCKED') {
+    totalBlocked++;
+    console.log(`[⚠ BLOCKED] ${s.id}: ${s.name} - ${s.details || ''}`);
+  } else {
+    totalTests++;
+    totalFailed++;
+    console.log(`[✗ FAIL] ${s.id}: ${s.name} - ${s.details || ''}`);
+  }
+}
+
+// 92. CASA JUNTO — B.5.5-PRE-PILOT-G3-A: AUDITORIA READ-ONLY PAGINADA, LIMITES DE CUSTO & PARIDADE RULES NO EMULATOR (5 CENÁRIOS: G3A-EMU-01..G3A-EMU-05)
+console.log('\n--- GRUPO 92: PRE-PILOT-G3-A — AUDITORIA READ-ONLY PAGINADA & PARIDADE RULES NO EMULATOR (5 CENÁRIOS) ---');
+const g3aSuite = await runPrePilotRemoteAuditG3AEmulatorTests();
+console.log(`PRE-PILOT G3-A STATUS: ${g3aSuite.status}`);
+console.log(`PRE-PILOT G3-A DIAGNOSTIC: ${g3aSuite.summary}`);
+if (g3aSuite.status === 'BLOCKED') {
+  totalBlocked += 5;
+  console.log('[⚠ BLOCKED] 5 cenários Pre-Pilot G3-A bloqueados por indisponibilidade dos emuladores Auth/Firestore.');
+}
+for (const s of g3aSuite.scenarios) {
   if (s.status === 'PASS') {
     totalTests++;
     totalPassed++;
