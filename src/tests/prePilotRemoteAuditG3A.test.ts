@@ -17,13 +17,15 @@ import {
 import {
   ALLOWED_REMOTE_AUDIT_COLLECTION_SCOPE,
   CANONICAL_PROJECT_ID,
+  DEFAULT_AUDIT_MAX_CONCURRENCY,
   EXPECTED_REMOTE_AUDIT_PURPOSE,
   EmulatorReadOnlyAuditReader,
   RemoteExecutionNotAuthorizedError,
   RemoteReadOnlyMembershipAuditAdapter,
   createHmacAuthorizationProofSignature,
   createHmacAuthorizationVerifier,
-  runReadOnlySecurityImpactAudit
+  runReadOnlySecurityImpactAudit,
+  validateRemoteAuthorizationContract
 } from '../../functions/src/services/membershipReadOnlyAuditArchitecture';
 
 export interface PrePilotG3AScenarioResult {
@@ -402,11 +404,11 @@ export async function runPrePilotRemoteAuditG3AEmulatorTests(): Promise<{
     );
 
     // -------------------------------------------------------------------------
-    // G3A-EMU-05 (G3A-01 & G3A-05 Real): Adaptador remoto bloqueado com REMOTE_EXECUTION_NOT_AUTHORIZED no contexto do Emulator
+    // G3A-EMU-05 (Bloco A + G3A-05 Real): Adaptador remoto bloqueado na entrada com 0 chamadas externas e validador rejeitando emulador
     // -------------------------------------------------------------------------
     await runScenario(
       'G3A-EMU-05',
-      '[EMULATOR] Adaptador remoto falha fechado (REMOTE_EXECUTION_NOT_AUTHORIZED) tanto com emulador ativo quanto com env limpa',
+      '[EMULATOR][HF1] Adaptador remoto falha na entrada (GATE_G3A_REMOTE_DISABLED, 0 chamadas) e validador rejeita FIRESTORE_EMULATOR_HOST',
       'FAIL_CLOSED',
       async () => {
         const secret = 'g3a-emu-contract-secret-32bytes-01';
@@ -417,6 +419,7 @@ export async function runPrePilotRemoteAuditG3AEmulatorTests(): Promise<{
           databaseId: REQUIRED_NAMED_DATABASE_ID,
           purpose: EXPECTED_REMOTE_AUDIT_PURPOSE,
           collectionScope: [...ALLOWED_REMOTE_AUDIT_COLLECTION_SCOPE],
+          issuerIdentity: 'security-approver@casajunto.internal',
           expectedAdminIdentity: 'casajunto-ro-auditor@trusty-coder-386311.iam.gserviceaccount.com',
           issuedAt: new Date(now - 10_000).toISOString(),
           expiresAt: new Date(now + 600_000).toISOString(),
@@ -431,41 +434,114 @@ export async function runPrePilotRemoteAuditG3AEmulatorTests(): Promise<{
             secret
           )
         };
-        const verifier = createHmacAuthorizationVerifier(secret);
+        const baseVerifier = createHmacAuthorizationVerifier(secret);
 
-        let blockedWithEmuEnv = false;
+        let blockedWithEmuEnvValidator = false;
         try {
-          await RemoteReadOnlyMembershipAuditAdapter.executeAuthorizedRemoteAudit({
+          await validateRemoteAuthorizationContract({
             contract,
-            verifier,
+            verifier: baseVerifier,
             env: { FIRESTORE_EMULATOR_HOST: `${EMULATOR_HOST}:${FIRESTORE_PORT}` }
           });
         } catch (err) {
           if (err instanceof RemoteExecutionNotAuthorizedError && err.reasonCode === 'EMULATOR_CONFIG_IN_REMOTE_MODE') {
-            blockedWithEmuEnv = true;
+            blockedWithEmuEnvValidator = true;
           }
         }
-        if (!blockedWithEmuEnv) {
-          throw new Error('Adaptador remoto deveria rejeitar FIRESTORE_EMULATOR_HOST presente');
+        if (!blockedWithEmuEnvValidator) {
+          throw new Error('Validador de contrato deveria rejeitar FIRESTORE_EMULATOR_HOST presente');
         }
 
-        let blockedCleanEnv = false;
-        try {
-          await RemoteReadOnlyMembershipAuditAdapter.executeAuthorizedRemoteAudit({
-            contract,
-            verifier,
-            env: {}
-          });
-        } catch (err) {
-          if (err instanceof RemoteExecutionNotAuthorizedError && err.reasonCode === 'GATE_G3A_REMOTE_DISABLED') {
-            blockedCleanEnv = true;
+        let spyCalls = 0;
+        const spyVerifier = {
+          verifySignature(c: typeof contract) {
+            spyCalls++;
+            return baseVerifier.verifySignature(c);
+          }
+        };
+
+        for (const testEnv of [
+          { FIRESTORE_EMULATOR_HOST: `${EMULATOR_HOST}:${FIRESTORE_PORT}` },
+          {}
+        ]) {
+          let blockedGate = false;
+          try {
+            await RemoteReadOnlyMembershipAuditAdapter.executeAuthorizedRemoteAudit({
+              contract,
+              verifier: spyVerifier,
+              env: testEnv,
+              onCredentialLoadAttempted: () => {
+                spyCalls++;
+              },
+              onClientInitAttempted: () => {
+                spyCalls++;
+              },
+              onNetworkCallAttempted: () => {
+                spyCalls++;
+              }
+            });
+          } catch (err) {
+            if (err instanceof RemoteExecutionNotAuthorizedError && err.reasonCode === 'GATE_G3A_REMOTE_DISABLED') {
+              blockedGate = true;
+            }
+          }
+          if (!blockedGate) {
+            throw new Error('Adaptador remoto deveria falhar imediatamente com GATE_G3A_REMOTE_DISABLED');
           }
         }
-        if (!blockedCleanEnv) {
-          throw new Error('Adaptador remoto deveria falhar com GATE_G3A_REMOTE_DISABLED mesmo com contrato assinado');
+
+        if (spyCalls !== 0) {
+          throw new Error(`Adaptador remoto realizou ${spyCalls} chamada(s) indevida(s) antes do bloqueio do gate!`);
         }
 
-        return 'Adaptador remoto 100% bloqueado (REMOTE_EXECUTION_NOT_AUTHORIZED) em todos os contextos.';
+        return 'Adaptador remoto 100% bloqueado na entrada (0 chamadas externas) e validador rejeitou modo emulador.';
+      }
+    );
+
+    // -------------------------------------------------------------------------
+    // G3A-EMU-06 (G3-A-HF1 Bloco C Real): Default maxConcurrency=1, métricas congeladas e zero estouro sob concorrência no Emulator
+    // -------------------------------------------------------------------------
+    await runScenario(
+      'G3A-EMU-06',
+      '[EMULATOR][HF1] Default maxConcurrency=1, métricas congeladas e concorrência controlada sem estouro de maxDocuments no Emulator',
+      'LIMITS_PARTIAL',
+      async () => {
+        const reader = new EmulatorReadOnlyAuditReader({
+          firestoreDb: adminDb as any,
+          projectId: PROJECT_ID,
+          databaseId: REQUIRED_NAMED_DATABASE_ID
+        });
+
+        const defaultReport = await runReadOnlySecurityImpactAudit({
+          reader,
+          limits: { pageSize: 20 }
+        });
+        if (
+          defaultReport.executionMetrics.limitsApplied.maxConcurrency !== DEFAULT_AUDIT_MAX_CONCURRENCY ||
+          defaultReport.executionMetrics.limitsApplied.maxConcurrency !== 1
+        ) {
+          throw new Error(
+            `Esperado maxConcurrency padrão = 1 no Emulator, obteve ${defaultReport.executionMetrics.limitsApplied.maxConcurrency}`
+          );
+        }
+        if (!Object.isFrozen(defaultReport.executionMetrics)) {
+          throw new Error('executionMetrics deve ser congelada (Object.freeze) após conclusão');
+        }
+        if (!defaultReport.executionMetrics.billableReadsEstimationCaveat) {
+          throw new Error('billableReadsEstimationCaveat deve explicitar que estimativa não é faturamento oficial');
+        }
+
+        const concurrentCapped = await runReadOnlySecurityImpactAudit({
+          reader,
+          limits: { pageSize: 2, maxDocuments: 5, maxConcurrency: 3 }
+        });
+        if (concurrentCapped.executionMetrics.documentsReadCount > 5) {
+          throw new Error(
+            `Estouro de maxDocuments=5 sob concorrência=3 no Emulator: leu ${concurrentCapped.executionMetrics.documentsReadCount}`
+          );
+        }
+
+        return `Emulator validou maxConcurrency=${defaultReport.executionMetrics.limitsApplied.maxConcurrency}, métricas congeladas e corte atômico <=5 (${concurrentCapped.executionMetrics.documentsReadCount} docs).`;
       }
     );
   } finally {

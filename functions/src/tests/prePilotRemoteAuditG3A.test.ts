@@ -1,5 +1,5 @@
 /**
- * CASA JUNTO — B.5.5-PRE-PILOT-G3-A (BLOCO J)
+ * CASA JUNTO — B.5.5-PRE-PILOT-G3-A + G3-A-HF1 (BLOCO J & BLOCO F)
  * Suíte unitária e com mocks explícitos para a arquitetura isolada de auditoria read-only.
  *
  * REGRAS:
@@ -7,6 +7,7 @@
  * - Distingue claramente verificações unitárias/estáticas, mocks de autorização/IAM e simulação sintética.
  */
 
+import { generateKeyPairSync } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import {
@@ -18,16 +19,29 @@ import {
 import {
   ALLOWED_REMOTE_AUDIT_COLLECTION_SCOPE,
   CANONICAL_PROJECT_ID,
+  DEFAULT_AUDIT_MAX_CONCURRENCY,
   EXPECTED_REMOTE_AUDIT_PURPOSE,
   REMOTE_EXECUTION_ENABLED,
+  ReadOnlyAuditDataReader,
+  ReadOnlyPageResult,
   RemoteAuthorizationContract,
   RemoteExecutionNotAuthorizedError,
   RemoteReadOnlyMembershipAuditAdapter,
+  RemoteRuntimeIdentityResult,
+  SingleUseExecutionStore,
+  SingleUseReservationInput,
+  SingleUseReservationResult,
   SyntheticReadOnlyAuditReader,
   buildG3A12ScenarioImpactFixture,
+  collectPaginatedDataset,
+  createEd25519AuthorizationProofSignature,
+  createEd25519AuthorizationVerifier,
   createHmacAuthorizationProofSignature,
   createHmacAuthorizationVerifier,
+  resolveAuditExecutionLimits,
   runReadOnlySecurityImpactAudit,
+  validateAndConsumeSingleUseAuthorization,
+  validateRemoteAuthorizationContract,
   validateRemoteRuntimeIamPreflight
 } from '../services/membershipReadOnlyAuditArchitecture';
 
@@ -43,6 +57,7 @@ function buildSignedContract(
     databaseId: CANONICAL_DATABASE_ID,
     purpose: EXPECTED_REMOTE_AUDIT_PURPOSE,
     collectionScope: [...ALLOWED_REMOTE_AUDIT_COLLECTION_SCOPE],
+    issuerIdentity: 'security-approver@casajunto.internal',
     expectedAdminIdentity: 'casajunto-ro-auditor@trusty-coder-386311.iam.gserviceaccount.com',
     issuedAt: new Date(now - 60_000).toISOString(),
     expiresAt: new Date(now + 30 * 60_000).toISOString(),
@@ -55,6 +70,63 @@ function buildSignedContract(
     ...base,
     signature: createHmacAuthorizationProofSignature(base, TEST_SIGNING_SECRET)
   };
+}
+
+function buildValidIamIdentity(
+  contract: RemoteAuthorizationContract,
+  overrides: Partial<RemoteRuntimeIdentityResult> = {}
+): RemoteRuntimeIdentityResult {
+  return {
+    activePrincipal: contract.expectedAdminIdentity,
+    verifiedViaExternalRuntime: true,
+    evidenceSource: 'CLOUD_ASSET_ANALYZER_AND_POLICY_TROUBLESHOOTER',
+    evidenceReliability: 'AUTHORITATIVE_POLICY_EVALUATOR',
+    effectiveRoles: ['roles/datastore.viewer'],
+    inheritedRoles: [],
+    effectivePermissions: [
+      'datastore.entities.get',
+      'datastore.entities.list',
+      'datastore.databases.get'
+    ],
+    hasUnknownOrInconclusivePermissions: false,
+    iamConditionVerified: true,
+    iamConditionState: 'SCOPED_TO_CANONICAL_DATABASE',
+    scopedDatabaseId: CANONICAL_DATABASE_ID,
+    ...overrides
+  };
+}
+
+class SimulatedPersistentCasSingleUseStore implements SingleUseExecutionStore {
+  private readonly persistedRecords: Record<string, { expiresAt: string; authorizationId: string }>;
+  private readonly lockedIds: Record<string, boolean> = Object.create(null);
+
+  constructor(backingState: Record<string, { expiresAt: string; authorizationId: string }>) {
+    this.persistedRecords = backingState;
+  }
+
+  public async reserveSingleUseExecution(
+    input: SingleUseReservationInput
+  ): Promise<SingleUseReservationResult> {
+    // Bloqueio síncrono CAS antes de qualquer await para evitar corrida concorrente
+    if (this.lockedIds[input.executionId] || this.persistedRecords[input.executionId]) {
+      return {
+        reserved: false,
+        storeKind: 'LOCAL_TEST_PERSISTENT_MOCK_STORE',
+        persistenceVerified: true
+      };
+    }
+    this.lockedIds[input.executionId] = true;
+    await new Promise(resolve => setTimeout(resolve, 10));
+    this.persistedRecords[input.executionId] = {
+      expiresAt: input.expiresAt,
+      authorizationId: input.authorizationId
+    };
+    return {
+      reserved: true,
+      storeKind: 'LOCAL_TEST_PERSISTENT_MOCK_STORE',
+      persistenceVerified: true
+    };
+  }
 }
 
 async function expectRemoteNotAuthorized(
@@ -106,23 +178,47 @@ export async function runPrePilotRemoteAuditG3ATests(): Promise<{
     }
   }
 
-  // G3A-01: Execução remota em G3-A falha fechada com REMOTE_EXECUTION_NOT_AUTHORIZED antes de cliente/credenciais/rede
-  await record('G3A-01', '[UNIT] tentativa de execução remota falha fechada antes de cliente, credenciais ou rede', async () => {
+  // G3A-01: Execução remota em G3-A falha fechada na 1a linha com REMOTE_EXECUTION_NOT_AUTHORIZED antes de qualquer chamada externa
+  await record('G3A-01', '[UNIT] tentativa de execução remota falha fechada na entrada antes de verificador, preflight, store, cliente, credenciais ou rede', async () => {
     if (REMOTE_EXECUTION_ENABLED !== false) {
-      throw new Error('REMOTE_EXECUTION_ENABLED deve ser false em G3-A');
+      throw new Error('REMOTE_EXECUTION_ENABLED deve ser false em G3-A / G3-A-HF1');
     }
     let clientInitCalled = false;
     let credLoadCalled = false;
     let networkCalled = false;
+    let verifierCalled = false;
+    let preflightCalled = false;
+    let storeCalled = false;
 
     const contract = buildSignedContract();
-    const verifier = createHmacAuthorizationVerifier(TEST_SIGNING_SECRET);
+    const baseVerifier = createHmacAuthorizationVerifier(TEST_SIGNING_SECRET);
 
     await expectRemoteNotAuthorized(
       () =>
         RemoteReadOnlyMembershipAuditAdapter.executeAuthorizedRemoteAudit({
           contract,
-          verifier,
+          verifier: {
+            verifySignature(c) {
+              verifierCalled = true;
+              return baseVerifier.verifySignature(c);
+            }
+          },
+          preflightChecker: {
+            async inspectActiveRuntimeIdentity() {
+              preflightCalled = true;
+              return buildValidIamIdentity(contract);
+            }
+          },
+          singleUseStore: {
+            async reserveSingleUseExecution() {
+              storeCalled = true;
+              return {
+                reserved: true,
+                storeKind: 'LOCAL_TEST_PERSISTENT_MOCK_STORE',
+                persistenceVerified: true
+              };
+            }
+          },
           env: {},
           onClientInitAttempted: () => {
             clientInitCalled = true;
@@ -138,19 +234,19 @@ export async function runPrePilotRemoteAuditG3ATests(): Promise<{
       'G3A-01 contrato válido ainda bloqueado no gate'
     );
 
-    if (clientInitCalled || credLoadCalled || networkCalled) {
-      throw new Error('Callback de cliente/credenciais/rede foi acionado apesar do bloqueio!');
+    if (clientInitCalled || credLoadCalled || networkCalled || verifierCalled || preflightCalled || storeCalled) {
+      throw new Error('Alguma dependência ou callback foi acionada apesar do bloqueio incondicional na entrada!');
     }
   });
 
-  // G3A-02: Rejeição de flags simples, env var isolada ou string de ticket arbitrária
-  await record('G3A-02', '[UNIT] rejeita allowRemoteReadOnly, authorizedReadOnlyTicket e env vars simples', async () => {
+  // G3A-02: Rejeição de flags simples, env var isolada ou string de ticket arbitrária (validador testado separadamente)
+  await record('G3A-02', '[UNIT] validador de contrato rejeita allowRemoteReadOnly, authorizedReadOnlyTicket e env vars simples', async () => {
     const contract = buildSignedContract();
     const verifier = createHmacAuthorizationVerifier(TEST_SIGNING_SECRET);
 
     await expectRemoteNotAuthorized(
       () =>
-        RemoteReadOnlyMembershipAuditAdapter.executeAuthorizedRemoteAudit({
+        validateRemoteAuthorizationContract({
           contract,
           verifier,
           rawInputFlags: { allowRemoteReadOnly: true },
@@ -162,7 +258,7 @@ export async function runPrePilotRemoteAuditG3ATests(): Promise<{
 
     await expectRemoteNotAuthorized(
       () =>
-        RemoteReadOnlyMembershipAuditAdapter.executeAuthorizedRemoteAudit({
+        validateRemoteAuthorizationContract({
           contract,
           verifier,
           rawInputFlags: { authorizedReadOnlyTicket: 'ANY-STRING-123' },
@@ -174,7 +270,7 @@ export async function runPrePilotRemoteAuditG3ATests(): Promise<{
 
     await expectRemoteNotAuthorized(
       () =>
-        RemoteReadOnlyMembershipAuditAdapter.executeAuthorizedRemoteAudit({
+        validateRemoteAuthorizationContract({
           contract,
           verifier,
           env: { G3B_ALLOW_REMOTE: 'true' }
@@ -184,26 +280,26 @@ export async function runPrePilotRemoteAuditG3ATests(): Promise<{
     );
   });
 
-  // G3A-03: Rejeição de (default) e default
-  await record('G3A-03', '[UNIT] rejeita bancos (default) e default no contrato remoto', async () => {
+  // G3A-03: Rejeição de (default) e default no validador de contrato
+  await record('G3A-03', '[UNIT] validador de contrato rejeita bancos (default) e default', async () => {
     const verifier = createHmacAuthorizationVerifier(TEST_SIGNING_SECRET);
     for (const badDb of ['(default)', 'default', ' (DEFAULT) ']) {
       const contract = buildSignedContract({ databaseId: badDb });
       await expectRemoteNotAuthorized(
-        () => RemoteReadOnlyMembershipAuditAdapter.executeAuthorizedRemoteAudit({ contract, verifier, env: {} }),
+        () => validateRemoteAuthorizationContract({ contract, verifier, env: {} }),
         'DEFAULT_DATABASE_FORBIDDEN',
         `DB proibido ${badDb}`
       );
     }
   });
 
-  // G3A-04: Rejeição de projectId/databaseId ausentes ou divergentes
-  await record('G3A-04', '[UNIT] rejeita projectId ou databaseId ausente/divergente dos valores canônicos', async () => {
+  // G3A-04: Rejeição de projectId/databaseId ausentes ou divergentes no validador de contrato
+  await record('G3A-04', '[UNIT] validador de contrato rejeita projectId ou databaseId ausente/divergente dos valores canônicos', async () => {
     const verifier = createHmacAuthorizationVerifier(TEST_SIGNING_SECRET);
 
     await expectRemoteNotAuthorized(
       () =>
-        RemoteReadOnlyMembershipAuditAdapter.executeAuthorizedRemoteAudit({
+        validateRemoteAuthorizationContract({
           contract: buildSignedContract({ projectId: 'wrong-project' }),
           verifier,
           env: {}
@@ -214,7 +310,7 @@ export async function runPrePilotRemoteAuditG3ATests(): Promise<{
 
     await expectRemoteNotAuthorized(
       () =>
-        RemoteReadOnlyMembershipAuditAdapter.executeAuthorizedRemoteAudit({
+        validateRemoteAuthorizationContract({
           contract: buildSignedContract({ databaseId: 'other-named-db' }),
           verifier,
           env: {}
@@ -225,7 +321,7 @@ export async function runPrePilotRemoteAuditG3ATests(): Promise<{
 
     await expectRemoteNotAuthorized(
       () =>
-        RemoteReadOnlyMembershipAuditAdapter.executeAuthorizedRemoteAudit({
+        validateRemoteAuthorizationContract({
           contract: buildSignedContract({ projectId: '' }),
           verifier,
           env: {}
@@ -235,14 +331,14 @@ export async function runPrePilotRemoteAuditG3ATests(): Promise<{
     );
   });
 
-  // G3A-05: Rejeição de FIRESTORE_EMULATOR_HOST em modo remoto
-  await record('G3A-05', '[UNIT] rejeita FIRESTORE_EMULATOR_HOST presente no adaptador remoto', async () => {
+  // G3A-05: Rejeição de FIRESTORE_EMULATOR_HOST no validador de contrato remoto
+  await record('G3A-05', '[UNIT] validador de contrato rejeita FIRESTORE_EMULATOR_HOST presente no modo remoto', async () => {
     const contract = buildSignedContract();
     const verifier = createHmacAuthorizationVerifier(TEST_SIGNING_SECRET);
 
     await expectRemoteNotAuthorized(
       () =>
-        RemoteReadOnlyMembershipAuditAdapter.executeAuthorizedRemoteAudit({
+        validateRemoteAuthorizationContract({
           contract,
           verifier,
           env: { FIRESTORE_EMULATOR_HOST: '127.0.0.1:8088' }
@@ -252,8 +348,8 @@ export async function runPrePilotRemoteAuditG3ATests(): Promise<{
     );
   });
 
-  // G3A-06: Rejeição de autorização expirada ou janela > 2h
-  await record('G3A-06', '[UNIT] rejeita contrato de autorização expirado ou com janela superior a 2h', async () => {
+  // G3A-06: Rejeição de autorização expirada ou janela > 2h no validador de contrato
+  await record('G3A-06', '[UNIT] validador de contrato rejeita autorização expirada ou janela superior a 2h', async () => {
     const verifier = createHmacAuthorizationVerifier(TEST_SIGNING_SECRET);
     const past = Date.now() - 120_000;
     const expired = buildSignedContract({
@@ -261,7 +357,7 @@ export async function runPrePilotRemoteAuditG3ATests(): Promise<{
       expiresAt: new Date(past).toISOString()
     });
     await expectRemoteNotAuthorized(
-      () => RemoteReadOnlyMembershipAuditAdapter.executeAuthorizedRemoteAudit({ contract: expired, verifier, env: {} }),
+      () => validateRemoteAuthorizationContract({ contract: expired, verifier, env: {} }),
       'EXPIRED_OR_INVALID_TIMESTAMP',
       'Contrato expirado'
     );
@@ -271,7 +367,7 @@ export async function runPrePilotRemoteAuditG3ATests(): Promise<{
       expiresAt: new Date(Date.now() + 5 * 60 * 60 * 1000).toISOString()
     });
     await expectRemoteNotAuthorized(
-      () => RemoteReadOnlyMembershipAuditAdapter.executeAuthorizedRemoteAudit({ contract: tooLong, verifier, env: {} }),
+      () => validateRemoteAuthorizationContract({ contract: tooLong, verifier, env: {} }),
       'EXPIRED_OR_INVALID_TIMESTAMP',
       'Janela > 2h'
     );
@@ -286,11 +382,9 @@ export async function runPrePilotRemoteAuditG3ATests(): Promise<{
           contract,
           preflightChecker: {
             async inspectActiveRuntimeIdentity() {
-              return {
-                activePrincipal: 'wrong-user@example.com',
-                effectiveRoles: ['roles/datastore.viewer'],
-                verifiedViaExternalRuntime: true
-              };
+              return buildValidIamIdentity(contract, {
+                activePrincipal: 'wrong-user@example.com'
+              });
             }
           }
         }),
@@ -299,25 +393,25 @@ export async function runPrePilotRemoteAuditG3ATests(): Promise<{
     );
   });
 
-  // G3A-08: Rejeição de collectionScope expandido além do mínimo
-  await record('G3A-08', '[UNIT] rejeita collectionScope fora da allowlist mínima read-only', async () => {
+  // G3A-08: Rejeição de collectionScope expandido além do mínimo no validador de contrato
+  await record('G3A-08', '[UNIT] validador de contrato rejeita collectionScope fora da allowlist mínima read-only', async () => {
     const verifier = createHmacAuthorizationVerifier(TEST_SIGNING_SECRET);
     const expanded = buildSignedContract({
       collectionScope: ['familyMemberships', 'assignments']
     });
     await expectRemoteNotAuthorized(
-      () => RemoteReadOnlyMembershipAuditAdapter.executeAuthorizedRemoteAudit({ contract: expanded, verifier, env: {} }),
+      () => validateRemoteAuthorizationContract({ contract: expanded, verifier, env: {} }),
       'SCOPE_MISMATCH',
       'Escopo expandido para assignments'
     );
   });
 
   // G3A-09: Rejeição de purpose divergente e assinatura HMAC inválida/adulterada
-  await record('G3A-09', '[UNIT] rejeita purpose divergente e assinatura HMAC adulterada', async () => {
+  await record('G3A-09', '[UNIT] validador de contrato rejeita purpose divergente e assinatura HMAC adulterada', async () => {
     const verifier = createHmacAuthorizationVerifier(TEST_SIGNING_SECRET);
     const wrongPurpose = buildSignedContract({ purpose: 'BULK_MIGRATION' });
     await expectRemoteNotAuthorized(
-      () => RemoteReadOnlyMembershipAuditAdapter.executeAuthorizedRemoteAudit({ contract: wrongPurpose, verifier, env: {} }),
+      () => validateRemoteAuthorizationContract({ contract: wrongPurpose, verifier, env: {} }),
       'PURPOSE_MISMATCH',
       'Purpose divergente'
     );
@@ -328,7 +422,7 @@ export async function runPrePilotRemoteAuditG3ATests(): Promise<{
       signature: 'a'.repeat(64)
     };
     await expectRemoteNotAuthorized(
-      () => RemoteReadOnlyMembershipAuditAdapter.executeAuthorizedRemoteAudit({ contract: tampered, verifier, env: {} }),
+      () => validateRemoteAuthorizationContract({ contract: tampered, verifier, env: {} }),
       'INVALID_SIGNATURE',
       'Assinatura adulterada'
     );
@@ -345,11 +439,9 @@ export async function runPrePilotRemoteAuditG3ATests(): Promise<{
             contract,
             preflightChecker: {
               async inspectActiveRuntimeIdentity() {
-                return {
-                  activePrincipal: contract.expectedAdminIdentity,
-                  effectiveRoles: ['roles/datastore.viewer', badRole],
-                  verifiedViaExternalRuntime: true
-                };
+                return buildValidIamIdentity(contract, {
+                  effectiveRoles: ['roles/datastore.viewer', badRole]
+                });
               }
             }
           }),
@@ -364,11 +456,10 @@ export async function runPrePilotRemoteAuditG3ATests(): Promise<{
           contract,
           preflightChecker: {
             async inspectActiveRuntimeIdentity() {
-              return {
-                activePrincipal: contract.expectedAdminIdentity,
+              return buildValidIamIdentity(contract, {
                 effectiveRoles: [],
-                verifiedViaExternalRuntime: true
-              };
+                effectivePermissions: []
+              });
             }
           }
         }),
@@ -392,7 +483,6 @@ export async function runPrePilotRemoteAuditG3ATests(): Promise<{
       .replace(/Set<string>/g, 'Collection<string>')
       .replace(/\.set\(/g, '.MAP_OR_WRITE_SET(');
 
-    // Verifica que não há chamadas de escrita Firestore no arquivo
     const dbWritePatterns = [
       /\.collection\([^)]*\).*\.set\s*\(/,
       /\.doc\([^)]*\).*\.set\s*\(/,
@@ -413,7 +503,6 @@ export async function runPrePilotRemoteAuditG3ATests(): Promise<{
         throw new Error(`Padrão proibido encontrado em membershipReadOnlyAuditArchitecture.ts: ${re}`);
       }
     }
-    // Confirma adicionalmente zero .update( fora do HMAC
     if (/\.update\s*\(/.test(stripped)) {
       throw new Error('Chamada .update( inesperada encontrada.');
     }
@@ -458,21 +547,18 @@ export async function runPrePilotRemoteAuditG3ATests(): Promise<{
       throw new Error('remoteRuntimePreflightStatus deve explicitar que preflight remoto não rodou no G3-A');
     }
 
-    // Todas as 10 categorias
     for (const cat of ALL_MEMBERSHIP_ANOMALY_CATEGORIES) {
       if (report.executiveSummary.categoryCounts[cat] < 1) {
         throw new Error(`Categoria "${cat}" teve contagem 0 na simulação de 12 cenários`);
       }
     }
 
-    // Famílias sem ADMIN válido ativo: fam-sim-02, fam-sim-12 (e fam-sim-06/07/08/09/11 têm ADMIN válido; checar >= 2)
     if (report.executiveSummary.familiesWithoutValidAdminCount < 2) {
       throw new Error(
         `Esperado >=2 famílias sem ADMIN válido ativo, obteve ${report.executiveSummary.familiesWithoutValidAdminCount}`
       );
     }
 
-    // Inativos legítimos (REVOKED e REMOVED do cenário 4)
     if (report.executiveSummary.canonicalInactiveValidCount !== 2) {
       throw new Error(`Esperado 2 vínculos inativos válidos, obteve ${report.executiveSummary.canonicalInactiveValidCount}`);
     }
@@ -480,7 +566,6 @@ export async function runPrePilotRemoteAuditG3ATests(): Promise<{
       throw new Error('Vínculos inativos legítimos devem gerar severidade INFORMATIONAL');
     }
 
-    // Severidades críticas e recomendação de bloqueio antes da remediação
     if (report.executiveSummary.severityCounts.CRITICAL < 2) {
       throw new Error('Esperado achados CRITICAL na simulação de impacto');
     }
@@ -491,7 +576,6 @@ export async function runPrePilotRemoteAuditG3ATests(): Promise<{
       throw new Error(`Recomendação inesperada: ${report.executiveSummary.deployGateRecommendation}`);
     }
 
-    // Todas as 5 categorias de remediação presentes
     const rem = report.executiveSummary.remediationCounts;
     for (const k of [
       'Correção de metadados',
@@ -505,7 +589,6 @@ export async function runPrePilotRemoteAuditG3ATests(): Promise<{
       }
     }
 
-    // Consistência matemática entre findings CRITICAL e severityCounts.CRITICAL
     const criticalFindingsCount = report.findings.filter(f => f.severity === 'CRITICAL').length;
     if (criticalFindingsCount !== report.executiveSummary.severityCounts.CRITICAL) {
       throw new Error(
@@ -545,7 +628,6 @@ export async function runPrePilotRemoteAuditG3ATests(): Promise<{
             userId: 'uid-pii-owner-secret',
             displayName: 'Maria Clara Oliveira',
             userEmail: 'mariaclara@ruajuriti.com.br',
-            // PII propositalmente injetada nos campos role e status!
             role: 'ADMIN Maria Clara <mariaclara@ruajuriti.com.br>',
             status: 'ACTIVE +55 11 99999-8888'
           }
@@ -581,13 +663,11 @@ export async function runPrePilotRemoteAuditG3ATests(): Promise<{
       }
     }
 
-    // Allowlist forçada em roleSnapshot e statusSnapshot
     const f0 = reportA1.findings[0];
     if (f0.roleSnapshot !== 'INVALID' || f0.statusSnapshot !== 'INVALID') {
       throw new Error(`Allowlist falhou: role=${f0.roleSnapshot}, status=${f0.statusSnapshot}`);
     }
 
-    // HMAC determinístico para mesma chave e distinto para outra chave
     if (f0.docRefHash !== reportA2.findings[0].docRefHash) {
       throw new Error('Pseudonimização HMAC deve ser determinística dentro da mesma chave');
     }
@@ -621,13 +701,15 @@ export async function runPrePilotRemoteAuditG3ATests(): Promise<{
       dataset: fixture
     });
 
-    // Cutoff por maxDocuments
     const rDocs = await runReadOnlySecurityImpactAudit({
       reader,
       limits: { pageSize: 3, maxDocuments: 5 }
     });
     if (!rDocs.executionMetrics.isPartialReport || rDocs.executionMetrics.abortReason !== 'MAX_DOCUMENTS_REACHED') {
       throw new Error(`Esperado parcial MAX_DOCUMENTS_REACHED, obteve ${rDocs.executionMetrics.abortReason}`);
+    }
+    if (rDocs.executionMetrics.documentsReadCount > 5) {
+      throw new Error(`Orçamento maxDocuments excedido: ${rDocs.executionMetrics.documentsReadCount}`);
     }
     if (rDocs.executiveSummary.deployGateRecommendation !== 'BLOCKED_PARTIAL_OR_TIMEOUT') {
       throw new Error('Relatório parcial deve bloquear recomendação de deploy');
@@ -636,7 +718,6 @@ export async function runPrePilotRemoteAuditG3ATests(): Promise<{
       throw new Error('Contabilidade de leituras/páginas não registrada');
     }
 
-    // Cutoff por maxFamilies
     const rFam = await runReadOnlySecurityImpactAudit({
       reader,
       limits: { pageSize: 2, maxFamilies: 3 }
@@ -645,7 +726,6 @@ export async function runPrePilotRemoteAuditG3ATests(): Promise<{
       throw new Error(`Esperado parcial MAX_FAMILIES_REACHED, obteve ${rFam.executionMetrics.abortReason}`);
     }
 
-    // Cutoff por maxDurationMs
     const slowReader = new SyntheticReadOnlyAuditReader({
       projectId: 'synthetic-local-fixture',
       databaseId: CANONICAL_DATABASE_ID,
@@ -670,6 +750,552 @@ export async function runPrePilotRemoteAuditG3ATests(): Promise<{
     if (pkgSrc.includes('inspectRealData')) {
       throw new Error('package.json não deve referenciar scripts legados inspectRealData');
     }
+  });
+
+  // =========================================================================
+  // CENÁRIOS G3-A-HF1 (BLOCOS A, B, C, D)
+  // =========================================================================
+
+  // G3A-HF1-01 (Bloco A): Bloqueio na entrada prova 0 chamadas a verifier, preflight, store, credenciais, SDK e rede mesmo com flags ou contrato válido
+  await record('G3A-HF1-01', '[UNIT][BLOCO A] executeAuthorizedRemoteAudit com contrato válido ou flags proibidas realiza 0 chamadas a verificador, preflight, store, SDK e rede', async () => {
+    let spiesCalled = 0;
+    const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+    const now = Date.now();
+    const unsigned: Omit<RemoteAuthorizationContract, 'signature'> = {
+      authorizationId: 'auth-hf1-ed25519',
+      projectId: CANONICAL_PROJECT_ID,
+      databaseId: CANONICAL_DATABASE_ID,
+      purpose: EXPECTED_REMOTE_AUDIT_PURPOSE,
+      collectionScope: [...ALLOWED_REMOTE_AUDIT_COLLECTION_SCOPE],
+      issuerIdentity: 'security-approver@casajunto.internal',
+      expectedAdminIdentity: 'casajunto-ro-auditor@trusty-coder-386311.iam.gserviceaccount.com',
+      issuedAt: new Date(now - 5_000).toISOString(),
+      expiresAt: new Date(now + 600_000).toISOString(),
+      executionId: `exec-hf1-${now}`,
+      codeVersion: 'g3a-hf1-sha',
+      signatureAlgorithm: 'ED25519'
+    };
+    const edContract: RemoteAuthorizationContract = {
+      ...unsigned,
+      signature: createEd25519AuthorizationProofSignature(unsigned, privateKey)
+    };
+    const baseEdVerifier = createEd25519AuthorizationVerifier(publicKey);
+
+    for (const extraInput of [
+      {},
+      { rawInputFlags: { allowRemoteReadOnly: true } },
+      { env: { FIRESTORE_EMULATOR_HOST: '127.0.0.1:8088' } }
+    ]) {
+      await expectRemoteNotAuthorized(
+        () =>
+          RemoteReadOnlyMembershipAuditAdapter.executeAuthorizedRemoteAudit({
+            contract: edContract,
+            verifier: {
+              verifySignature(c) {
+                spiesCalled++;
+                return baseEdVerifier.verifySignature(c);
+              }
+            },
+            preflightChecker: {
+              async inspectActiveRuntimeIdentity() {
+                spiesCalled++;
+                return buildValidIamIdentity(edContract);
+              }
+            },
+            singleUseStore: {
+              async reserveSingleUseExecution() {
+                spiesCalled++;
+                return {
+                  reserved: true,
+                  storeKind: 'EXTERNAL_PERSISTENT_CAS_STORE',
+                  persistenceVerified: true
+                };
+              }
+            },
+            onCredentialLoadAttempted: () => {
+              spiesCalled++;
+            },
+            onClientInitAttempted: () => {
+              spiesCalled++;
+            },
+            onNetworkCallAttempted: () => {
+              spiesCalled++;
+            },
+            ...extraInput
+          }),
+        'GATE_G3A_REMOTE_DISABLED',
+        'Bloco A gate na entrada'
+      );
+    }
+
+    if (spiesCalled !== 0) {
+      throw new Error(`Esperado 0 chamadas a dependências externas/callbacks, obteve ${spiesCalled}`);
+    }
+  });
+
+  // G3A-HF1-02 (Bloco B): Rejeita custom role com nome legítimo contendo escrita/admin ou sem definição expandida
+  await record('G3A-HF1-02', '[MOCK][BLOCO B] rejeita custom role com nome benigno se contiver datastore.entities.update ou sem includedPermissions', async () => {
+    const contract = buildSignedContract();
+
+    // Custom role sem definição expandida (só prefixo do nome)
+    await expectRemoteNotAuthorized(
+      () =>
+        validateRemoteRuntimeIamPreflight({
+          contract,
+          preflightChecker: {
+            async inspectActiveRuntimeIdentity() {
+              return buildValidIamIdentity(contract, {
+                effectiveRoles: ['projects/trusty-coder-386311/roles/customReadOnlyAuditor'],
+                customRoleDefinitions: []
+              });
+            }
+          }
+        }),
+      'IAM_PREFLIGHT_REJECTED',
+      'Custom role apenas por prefixo sem definição'
+    );
+
+    // Custom role com nome benigno mas contendo permissão de escrita
+    await expectRemoteNotAuthorized(
+      () =>
+        validateRemoteRuntimeIamPreflight({
+          contract,
+          preflightChecker: {
+            async inspectActiveRuntimeIdentity() {
+              return buildValidIamIdentity(contract, {
+                effectiveRoles: ['projects/trusty-coder-386311/roles/customReadOnlyAuditor'],
+                customRoleDefinitions: [
+                  {
+                    roleName: 'projects/trusty-coder-386311/roles/customReadOnlyAuditor',
+                    includedPermissions: [
+                      'datastore.entities.get',
+                      'datastore.entities.list',
+                      'datastore.databases.get',
+                      'datastore.entities.update'
+                    ]
+                  }
+                ]
+              });
+            }
+          }
+        }),
+      'IAM_PREFLIGHT_REJECTED',
+      'Custom role benigna com permissão de escrita'
+    );
+  });
+
+  // G3A-HF1-03 (Bloco B): Rejeita papéis herdados amplos, permissões efetivas de escrita/admin, ausência de leitura e estado inconclusivo
+  await record('G3A-HF1-03', '[MOCK][BLOCO B] rejeita papéis herdados, permissões efetivas extras/wildcard, falta de datastore.databases.get e evidência inconclusiva', async () => {
+    const contract = buildSignedContract();
+
+    // Papel herdado com escrita
+    await expectRemoteNotAuthorized(
+      () =>
+        validateRemoteRuntimeIamPreflight({
+          contract,
+          preflightChecker: {
+            async inspectActiveRuntimeIdentity() {
+              return buildValidIamIdentity(contract, {
+                inheritedRoles: ['roles/datastore.user']
+              });
+            }
+          }
+        }),
+      'IAM_PREFLIGHT_REJECTED',
+      'Papel herdado de escrita'
+    );
+
+    // Permissão efetiva extra de deleção
+    await expectRemoteNotAuthorized(
+      () =>
+        validateRemoteRuntimeIamPreflight({
+          contract,
+          preflightChecker: {
+            async inspectActiveRuntimeIdentity() {
+              return buildValidIamIdentity(contract, {
+                effectivePermissions: [
+                  'datastore.entities.get',
+                  'datastore.entities.list',
+                  'datastore.databases.get',
+                  'datastore.entities.delete'
+                ]
+              });
+            }
+          }
+        }),
+      'IAM_PREFLIGHT_REJECTED',
+      'Permissão efetiva de delete'
+    );
+
+    // Permissão de leitura obrigatória ausente
+    await expectRemoteNotAuthorized(
+      () =>
+        validateRemoteRuntimeIamPreflight({
+          contract,
+          preflightChecker: {
+            async inspectActiveRuntimeIdentity() {
+              return buildValidIamIdentity(contract, {
+                effectivePermissions: ['datastore.entities.get', 'datastore.entities.list']
+              });
+            }
+          }
+        }),
+      'IAM_PREFLIGHT_REJECTED',
+      'Falta datastore.databases.get'
+    );
+
+    // Evidência inconclusiva ou não autoritativa
+    await expectRemoteNotAuthorized(
+      () =>
+        validateRemoteRuntimeIamPreflight({
+          contract,
+          preflightChecker: {
+            async inspectActiveRuntimeIdentity() {
+              return buildValidIamIdentity(contract, {
+                evidenceReliability: 'INCONCLUSIVE',
+                hasUnknownOrInconclusivePermissions: true
+              });
+            }
+          }
+        }),
+      'IAM_PREFLIGHT_REJECTED',
+      'Evidência inconclusiva'
+    );
+  });
+
+  // G3A-HF1-04 (Bloco B): Rejeita condição IAM irrestrita/divergente e aceita custom role estritamente read-only com escopo canônico
+  await record('G3A-HF1-04', '[MOCK][BLOCO B] rejeita IAM sem escopo no banco canônico e aceita custom role com allowlist read-only exata', async () => {
+    const contract = buildSignedContract();
+
+    await expectRemoteNotAuthorized(
+      () =>
+        validateRemoteRuntimeIamPreflight({
+          contract,
+          preflightChecker: {
+            async inspectActiveRuntimeIdentity() {
+              return buildValidIamIdentity(contract, {
+                iamConditionVerified: false,
+                iamConditionState: 'UNBOUNDED',
+                scopedDatabaseId: '(default)'
+              });
+            }
+          }
+        }),
+      'IAM_PREFLIGHT_REJECTED',
+      'Condição IAM irrestrita'
+    );
+
+    const validated = await validateRemoteRuntimeIamPreflight({
+      contract,
+      preflightChecker: {
+        async inspectActiveRuntimeIdentity() {
+          return buildValidIamIdentity(contract, {
+            effectiveRoles: ['projects/trusty-coder-386311/roles/casajuntoReadOnlyAudit'],
+            customRoleDefinitions: [
+              {
+                roleName: 'projects/trusty-coder-386311/roles/casajuntoReadOnlyAudit',
+                includedPermissions: [
+                  'datastore.entities.get',
+                  'datastore.entities.list',
+                  'datastore.databases.get'
+                ]
+              }
+            ]
+          });
+        }
+      }
+    });
+    if (validated.activePrincipal !== contract.expectedAdminIdentity) {
+      throw new Error('Preflight válido deveria retornar a identidade validada');
+    }
+  });
+
+  // G3A-HF1-05 (Bloco C): maxConcurrency padrão = 1
+  await record('G3A-HF1-05', '[UNIT][BLOCO C] resolveAuditExecutionLimits define maxConcurrency padrão igual a 1', () => {
+    const resolved = resolveAuditExecutionLimits();
+    if (DEFAULT_AUDIT_MAX_CONCURRENCY !== 1 || resolved.maxConcurrency !== 1) {
+      throw new Error(`Esperado maxConcurrency padrão = 1, obteve ${resolved.maxConcurrency}`);
+    }
+  });
+
+  // G3A-HF1-06 (Bloco C): Reserva atômica sob concorrência respeita maxDocuments sem estouro e sem falso aborto em famílias vazias
+  await record('G3A-HF1-06', '[UNIT][BLOCO C] workers concorrentes respeitam estritamente maxDocuments (0 estouro) e liberam slots não usados em famílias vazias', async () => {
+    // Caso 1: 4 famílias, cada uma com 3 membros -> total 4 + 0 + 12 = 16 docs; maxDocuments = 7, maxConcurrency = 4, pageSize = 3
+    const families = ['f1', 'f2', 'f3', 'f4'].map(fid => ({
+      familyId: fid,
+      data: { id: fid, ownerUserId: `u_${fid}` },
+      members: [
+        { memberId: 'm1', data: { userId: `u1_${fid}`, role: 'ADMIN', active: true } },
+        { memberId: 'm2', data: { userId: `u2_${fid}`, role: 'MEMBER', active: true } },
+        { memberId: 'm3', data: { userId: `u3_${fid}`, role: 'MEMBER', active: true } }
+      ]
+    }));
+    const reader = new SyntheticReadOnlyAuditReader({
+      projectId: 'synthetic-local-fixture',
+      databaseId: CANONICAL_DATABASE_ID,
+      dataset: { families, memberships: [] },
+      pageDelayMs: 8
+    });
+    const res = await collectPaginatedDataset(reader, {
+      pageSize: 3,
+      maxDocuments: 7,
+      maxConcurrency: 4
+    });
+    if (res.metrics.documentsReadCount > 7) {
+      throw new Error(`Estouro de maxDocuments=7 sob concorrência=4: leu ${res.metrics.documentsReadCount}`);
+    }
+    if (!res.metrics.isPartialReport || res.metrics.abortReason !== 'MAX_DOCUMENTS_REACHED') {
+      throw new Error(`Esperado parcial MAX_DOCUMENTS_REACHED, obteve ${res.metrics.abortReason}`);
+    }
+
+    // Caso 2: 2 famílias (2 docs) + 0 memberships + f1 tem 0 membros, f2 tem 2 membros -> total exato 4 docs; maxDocuments = 4, maxConcurrency = 2
+    // Garante que Worker 1 (f1 vazia) devolve slots para Worker 2 (f2 com 2 membros) sem falso aborto!
+    const exactDataset = {
+      families: [
+        { familyId: 'fa', data: { id: 'fa', ownerUserId: 'ua' }, members: [] },
+        {
+          familyId: 'fb',
+          data: { id: 'fb', ownerUserId: 'ub' },
+          members: [
+            { memberId: 'mb1', data: { userId: 'ub1', role: 'ADMIN', active: true } },
+            { memberId: 'mb2', data: { userId: 'ub2', role: 'MEMBER', active: true } }
+          ]
+        }
+      ],
+      memberships: []
+    };
+    const exactReader = new SyntheticReadOnlyAuditReader({
+      projectId: 'synthetic-local-fixture',
+      databaseId: CANONICAL_DATABASE_ID,
+      dataset: exactDataset,
+      pageDelayMs: 5
+    });
+    const exactRes = await collectPaginatedDataset(exactReader, {
+      pageSize: 2,
+      maxDocuments: 4,
+      maxConcurrency: 2
+    });
+    if (exactRes.metrics.isPartialReport || exactRes.metrics.documentsReadCount !== 4) {
+      throw new Error(
+        `Esperado coleta completa exata (4 docs, isPartial=false), obteve docs=${exactRes.metrics.documentsReadCount}, partial=${exactRes.metrics.isPartialReport}`
+      );
+    }
+  });
+
+  // G3A-HF1-07 (Bloco C): Falhas simultâneas de múltiplos workers e contabilidade de queries vazias + retries
+  await record('G3A-HF1-07', '[UNIT][BLOCO C] falhas simultâneas de workers tratam erro sem crash e contabilizam emptyQueriesCount e retriesExecuted', async () => {
+    let memberAttempts = 0;
+    const flakyReader: ReadOnlyAuditDataReader = {
+      getReaderMetadata: () => ({
+        readerType: 'synthetic',
+        projectId: 'synthetic-local-fixture',
+        databaseId: CANONICAL_DATABASE_ID,
+        targetVerificationStage: 'LOCAL_CONFIG_ONLY'
+      }),
+      async listFamiliesPage(): Promise<ReadOnlyPageResult<{ familyId: string; data: Record<string, unknown> }>> {
+        return {
+          items: [
+            { familyId: 'fam_err_1', data: {} },
+            { familyId: 'fam_err_2', data: {} }
+          ],
+          nextCursor: null,
+          hasMore: false,
+          estimatedBillableReads: 2
+        };
+      },
+      async listMembershipsPage(): Promise<ReadOnlyPageResult<any>> {
+        // Query vazia -> deve incrementar emptyQueriesCount e somar >=1 read estimado
+        return { items: [], nextCursor: null, hasMore: false, estimatedBillableReads: 1 };
+      },
+      async listFamilyMembersPage(): Promise<ReadOnlyPageResult<{ memberId: string; data: Record<string, unknown> }>> {
+        memberAttempts++;
+        await new Promise(resolve => setTimeout(resolve, 5));
+        throw new Error('SIMULATED_CONCURRENT_READ_FAILURE');
+      }
+    };
+
+    const out = await collectPaginatedDataset(flakyReader, {
+      maxConcurrency: 2,
+      maxRetries: 1,
+      pageSize: 10
+    });
+    if (!out.metrics.isPartialReport || out.metrics.abortReason !== 'READ_ERROR') {
+      throw new Error(`Esperado READ_ERROR com isPartialReport=true, obteve ${out.metrics.abortReason}`);
+    }
+    if (out.metrics.emptyQueriesCount !== 1) {
+      throw new Error(`Esperado emptyQueriesCount=1, obteve ${out.metrics.emptyQueriesCount}`);
+    }
+    if (out.metrics.retriesExecuted < 1 || memberAttempts < 2) {
+      throw new Error(`Esperado retriesExecuted>=1, obteve retries=${out.metrics.retriesExecuted}`);
+    }
+    if (out.metrics.estimatedBillableReads < 4) {
+      throw new Error(`Esperado estimativa >=4 incluindo queries + empty + retries, obteve ${out.metrics.estimatedBillableReads}`);
+    }
+  });
+
+  // G3A-HF1-08 (Bloco C): Consulta lenta com timeout liquida tardiamente sem alterar metrics congeladas nem vazar rejeição
+  await record('G3A-HF1-08', '[UNIT][BLOCO C] liquidação tardia após timeout não altera metrics congeladas e contabiliza timedOutPendingQueriesCount', async () => {
+    let settleLateQuery!: () => void;
+    const lateReader: ReadOnlyAuditDataReader = {
+      getReaderMetadata: () => ({
+        readerType: 'synthetic',
+        projectId: 'synthetic-local-fixture',
+        databaseId: CANONICAL_DATABASE_ID,
+        targetVerificationStage: 'LOCAL_CONFIG_ONLY'
+      }),
+      async listFamiliesPage() {
+        return {
+          items: [{ familyId: 'fam_slow', data: { id: 'fam_slow' } }],
+          nextCursor: null,
+          hasMore: false,
+          estimatedBillableReads: 1
+        };
+      },
+      async listMembershipsPage() {
+        await new Promise<void>(resolve => {
+          settleLateQuery = resolve;
+        });
+        return {
+          items: [{ docId: 'late_doc', data: { familyId: 'fam_slow', userId: 'u', role: 'ADMIN', status: 'ACTIVE' } }],
+          nextCursor: null,
+          hasMore: false,
+          estimatedBillableReads: 1
+        };
+      },
+      async listFamilyMembersPage() {
+        return { items: [], nextCursor: null, hasMore: false, estimatedBillableReads: 1 };
+      }
+    };
+
+    const res = await collectPaginatedDataset(lateReader, {
+      requestTimeoutMs: 15,
+      maxDurationMs: 40,
+      maxRetries: 0
+    });
+
+    if (!res.metrics.isPartialReport || res.metrics.timedOutPendingQueriesCount !== 1) {
+      throw new Error(
+        `Esperado isPartialReport=true e timedOutPendingQueriesCount=1, obteve partial=${res.metrics.isPartialReport}, pending=${res.metrics.timedOutPendingQueriesCount}`
+      );
+    }
+    if (!Object.isFrozen(res.metrics) || !Object.isFrozen(res.metrics.limitsApplied)) {
+      throw new Error('metrics e limitsApplied devem ser imutáveis (Object.freeze)');
+    }
+
+    const docsSnapshotBefore = res.metrics.documentsReadCount;
+    const pagesSnapshotBefore = res.metrics.pagesRead;
+    // Libera a query tardia após coleta já retornada e congelada
+    settleLateQuery();
+    await new Promise(resolve => setTimeout(resolve, 20));
+
+    if (res.metrics.documentsReadCount !== docsSnapshotBefore || res.metrics.pagesRead !== pagesSnapshotBefore) {
+      throw new Error('Liquidação tardia após timeout mutou metrics já emitidas!');
+    }
+  });
+
+  // G3A-HF1-09 (Bloco D): Separação rigorosa issuerIdentity vs expectedAdminIdentity + assinatura assimétrica Ed25519
+  await record('G3A-HF1-09', '[UNIT][BLOCO D] rejeita autoautorização (issuer === executor) e valida assinatura assimétrica ED25519', async () => {
+    const verifier = createHmacAuthorizationVerifier(TEST_SIGNING_SECRET);
+    const selfIssued = buildSignedContract({
+      issuerIdentity: 'casajunto-ro-auditor@trusty-coder-386311.iam.gserviceaccount.com',
+      expectedAdminIdentity: 'casajunto-ro-auditor@trusty-coder-386311.iam.gserviceaccount.com'
+    });
+    await expectRemoteNotAuthorized(
+      () => validateRemoteAuthorizationContract({ contract: selfIssued, verifier, env: {} }),
+      'ISSUER_EXECUTOR_SEPARATION_VIOLATION',
+      'Autoautorização deve falhar'
+    );
+
+    const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+    const now = Date.now();
+    const unsignedEd: Omit<RemoteAuthorizationContract, 'signature'> = {
+      authorizationId: 'auth-ed25519-01',
+      projectId: CANONICAL_PROJECT_ID,
+      databaseId: CANONICAL_DATABASE_ID,
+      purpose: EXPECTED_REMOTE_AUDIT_PURPOSE,
+      collectionScope: [...ALLOWED_REMOTE_AUDIT_COLLECTION_SCOPE],
+      issuerIdentity: 'security-officer@casajunto.internal',
+      expectedAdminIdentity: 'casajunto-ro-auditor@trusty-coder-386311.iam.gserviceaccount.com',
+      issuedAt: new Date(now - 5_000).toISOString(),
+      expiresAt: new Date(now + 600_000).toISOString(),
+      executionId: `exec-ed-${now}`,
+      codeVersion: 'g3a-hf1-sha',
+      signatureAlgorithm: 'ED25519'
+    };
+    const signedEd: RemoteAuthorizationContract = {
+      ...unsignedEd,
+      signature: createEd25519AuthorizationProofSignature(unsignedEd, privateKey)
+    };
+    const edVerifier = createEd25519AuthorizationVerifier(publicKey);
+
+    await validateRemoteAuthorizationContract({ contract: signedEd, verifier: edVerifier, expectedCodeVersion: 'g3a-hf1-sha', env: {} });
+
+    const tamperedEd: RemoteAuthorizationContract = { ...signedEd, codeVersion: 'other-sha' };
+    await expectRemoteNotAuthorized(
+      () => validateRemoteAuthorizationContract({ contract: tamperedEd, verifier: edVerifier, env: {} }),
+      'INVALID_SIGNATURE',
+      'Ed25519 adulterado'
+    );
+  });
+
+  // G3A-HF1-10 (Bloco D): Proteção single-use persistente contra replay após reinicialização simulada e corrida concorrente
+  await record('G3A-HF1-10', '[MOCK][BLOCO D] store single-use bloqueia store ausente/efêmero, bloqueia replay após restart simulado e vence corrida concorrente (1 de 5)', async () => {
+    const contract = buildSignedContract({ executionId: `exec-cas-${Date.now()}` });
+
+    // Rejeita ausência de store
+    await expectRemoteNotAuthorized(
+      () => validateAndConsumeSingleUseAuthorization({ contract, singleUseStore: null }),
+      'REPLAY_STORE_REQUIRED',
+      'Store ausente'
+    );
+
+    // Rejeita store marcado como apenas em memória de processo
+    await expectRemoteNotAuthorized(
+      () =>
+        validateAndConsumeSingleUseAuthorization({
+          contract,
+          singleUseStore: {
+            async reserveSingleUseExecution() {
+              return {
+                reserved: true,
+                storeKind: 'EPHEMERAL_IN_MEMORY_ONLY',
+                persistenceVerified: false
+              };
+            }
+          }
+        }),
+      'REPLAY_STORE_REQUIRED',
+      'Store apenas em memória'
+    );
+
+    // Simula persistência entre reinicializações (duas instâncias independentes lendo o mesmo backing store) e corrida concorrente
+    const sharedPersistentBacking: Record<string, { expiresAt: string; authorizationId: string }> = Object.create(null);
+    const storeInstanceA = new SimulatedPersistentCasSingleUseStore(sharedPersistentBacking);
+
+    const raceOutcomes = await Promise.allSettled(
+      Array.from({ length: 5 }, () =>
+        validateAndConsumeSingleUseAuthorization({ contract, singleUseStore: storeInstanceA })
+      )
+    );
+    const fulfilledCount = raceOutcomes.filter(r => r.status === 'fulfilled').length;
+    const replayRejectedCount = raceOutcomes.filter(
+      r =>
+        r.status === 'rejected' &&
+        r.reason instanceof RemoteExecutionNotAuthorizedError &&
+        r.reason.reasonCode === 'REPLAY_EXECUTION_ID'
+    ).length;
+
+    if (fulfilledCount !== 1 || replayRejectedCount !== 4) {
+      throw new Error(`Esperado exatamente 1 vencedor e 4 REPLAY_EXECUTION_ID na corrida, obteve ok=${fulfilledCount}, replay=${replayRejectedCount}`);
+    }
+
+    // Simula reinicialização completa do processo com nova instância de store
+    const storeInstanceAfterRestart = new SimulatedPersistentCasSingleUseStore(sharedPersistentBacking);
+    await expectRemoteNotAuthorized(
+      () => validateAndConsumeSingleUseAuthorization({ contract, singleUseStore: storeInstanceAfterRestart }),
+      'REPLAY_EXECUTION_ID',
+      'Replay após reinicialização simulada'
+    );
   });
 
   return { passed, failed, results };

@@ -17,7 +17,14 @@
  *    - Controles de volume, custo, timeout, concorrência e consistência temporal.
  */
 
-import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import {
+  createHmac,
+  randomBytes,
+  sign as cryptoSign,
+  timingSafeEqual,
+  verify as cryptoVerify,
+  type KeyLike
+} from 'node:crypto';
 import type { Firestore } from 'firebase-admin/firestore';
 import {
   ALL_MEMBERSHIP_ANOMALY_CATEGORIES,
@@ -56,10 +63,25 @@ export type RemoteAuditCollectionScopeItem = (typeof ALLOWED_REMOTE_AUDIT_COLLEC
 export const EXPECTED_REMOTE_AUDIT_PURPOSE = 'PRE_PILOT_G3B_READ_ONLY_MEMBERSHIP_AUDIT' as const;
 
 /**
- * Trava rígida de gate para B.5.5-PRE-PILOT-G3-A.
- * NÃO depende de variável de ambiente; impede qualquer execução remota neste gate.
+ * Trava rígida de gate para B.5.5-PRE-PILOT-G3-A (e G3-A-HF1).
+ * NÃO depende de variável de ambiente; impede qualquer execução remota neste gate
+ * ANTES de verificar contrato, assinatura, preflight IAM, credenciais, SDK ou rede.
  */
 export const REMOTE_EXECUTION_ENABLED = false as const;
+
+export const DEFAULT_AUDIT_MAX_CONCURRENCY = 1 as const;
+
+export const ALLOWED_IAM_READONLY_PERMISSIONS = [
+  'datastore.entities.get',
+  'datastore.entities.list',
+  'datastore.databases.get'
+] as const;
+
+export const REQUIRED_IAM_READONLY_PERMISSIONS = [
+  'datastore.entities.get',
+  'datastore.entities.list',
+  'datastore.databases.get'
+] as const;
 
 export type RemoteRejectionReasonCode =
   | 'GATE_G3A_REMOTE_DISABLED'
@@ -72,10 +94,12 @@ export type RemoteRejectionReasonCode =
   | 'PURPOSE_MISMATCH'
   | 'SCOPE_MISMATCH'
   | 'IDENTITY_MISMATCH'
+  | 'ISSUER_EXECUTOR_SEPARATION_VIOLATION'
   | 'INVALID_SIGNATURE'
   | 'EMULATOR_CONFIG_IN_REMOTE_MODE'
   | 'IAM_PREFLIGHT_REJECTED'
-  | 'REPLAY_EXECUTION_ID';
+  | 'REPLAY_EXECUTION_ID'
+  | 'REPLAY_STORE_REQUIRED';
 
 export class RemoteExecutionNotAuthorizedError extends Error {
   public readonly code = 'REMOTE_EXECUTION_NOT_AUTHORIZED' as const;
@@ -213,19 +237,23 @@ export type AuditAbortReason =
   | 'READ_ERROR';
 
 export interface CollectionExecutionMetrics {
-  collectionStartedAt: string;
-  collectionFinishedAt: string;
-  durationMs: number;
-  consistencyWindowModel: 'NON_ATOMIC_PAGINATED_READ_ONLY_SNAPSHOT';
-  temporalConsistencyCaveat: string;
-  pagesRead: number;
-  documentsReadCount: number;
-  estimatedBillableReads: number;
-  retriesExecuted: number;
-  limitsApplied: ResolvedAuditExecutionLimits;
-  isPartialReport: boolean;
-  abortReason: AuditAbortReason;
-  deployBlockingReason: string | null;
+  readonly collectionStartedAt: string;
+  readonly collectionFinishedAt: string;
+  readonly durationMs: number;
+  readonly consistencyWindowModel: 'NON_ATOMIC_PAGINATED_READ_ONLY_SNAPSHOT';
+  readonly temporalConsistencyCaveat: string;
+  readonly pagesRead: number;
+  readonly emptyQueriesCount: number;
+  readonly documentsReadCount: number;
+  readonly estimatedBillableReads: number;
+  readonly billableReadsEstimationCaveat: string;
+  readonly retriesExecuted: number;
+  readonly timedOutPendingQueriesCount: number;
+  readonly maxConcurrencyRecommendedForFirstRealAudit: 1;
+  readonly limitsApplied: ResolvedAuditExecutionLimits;
+  readonly isPartialReport: boolean;
+  readonly abortReason: AuditAbortReason;
+  readonly deployBlockingReason: string | null;
 }
 
 export function resolveAuditExecutionLimits(limits?: AuditExecutionLimits): ResolvedAuditExecutionLimits {
@@ -234,7 +262,7 @@ export function resolveAuditExecutionLimits(limits?: AuditExecutionLimits): Reso
   const maxFamilies = clampInt(limits?.maxFamilies ?? 1000, 1, 50000, 'maxFamilies');
   const maxDurationMs = clampInt(limits?.maxDurationMs ?? 60000, 10, 600000, 'maxDurationMs');
   const requestTimeoutMs = clampInt(limits?.requestTimeoutMs ?? 10000, 10, 120000, 'requestTimeoutMs');
-  const maxConcurrency = clampInt(limits?.maxConcurrency ?? 3, 1, 5, 'maxConcurrency');
+  const maxConcurrency = clampInt(limits?.maxConcurrency ?? DEFAULT_AUDIT_MAX_CONCURRENCY, 1, 5, 'maxConcurrency');
   const maxRetries = clampInt(limits?.maxRetries ?? 2, 0, 3, 'maxRetries');
   return {
     pageSize,
@@ -536,11 +564,32 @@ class PageTimeoutError extends Error {
 
 async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
+  let timedOut = false;
+
+  // Evita UnhandledPromiseRejection caso a promise original rejeite ou resolva após o timeout
+  const guarded = promise.then(
+    val => {
+      if (timedOut) {
+        throw new PageTimeoutError(`${label}: liquidação tardia descartada após timeout.`);
+      }
+      return val;
+    },
+    err => {
+      if (timedOut) {
+        return undefined as never;
+      }
+      throw err;
+    }
+  );
+  // Silencia eventual rejeição residual se o race já venceu pelo timeout
+  guarded.catch(() => {});
+
   try {
     return await Promise.race([
-      promise,
+      guarded,
       new Promise<never>((_, reject) => {
         timer = setTimeout(() => {
+          timedOut = true;
           reject(new PageTimeoutError(`${label}: tempo limite de ${timeoutMs}ms excedido.`));
         }, timeoutMs);
       })
@@ -672,15 +721,36 @@ export async function collectPaginatedDataset(
   const collectionStartedAt = new Date(startedMs).toISOString();
 
   let pagesRead = 0;
+  let emptyQueriesCount = 0;
   let documentsReadCount = 0;
+  let reservedDocumentSlots = 0;
+  let activeReservedQueries = 0;
   let estimatedBillableReads = 0;
   let retriesExecuted = 0;
+  let timedOutPendingQueriesCount = 0;
   let abortReason: AuditAbortReason = 'NONE';
   let isPartialReport = false;
+  let finalized = false;
 
   const memberships: SyntheticMembershipRecord[] = [];
   const rawFamilies: Array<{ familyId: string; data: Record<string, unknown> }> = [];
   const familyMembersMap = new Map<string, Array<{ memberId: string; data: Record<string, unknown> }>>();
+  const slotWaiters: Array<() => void> = [];
+
+  function notifySlotWaiters(): void {
+    while (slotWaiters.length > 0) {
+      const wake = slotWaiters.shift();
+      wake?.();
+    }
+  }
+
+  function markAbort(reason: AuditAbortReason): void {
+    if (!isPartialReport) {
+      isPartialReport = true;
+      abortReason = reason;
+    }
+    notifySlotWaiters();
+  }
 
   function remainingBudgetMs(): number {
     return limits.maxDurationMs - (Date.now() - startedMs);
@@ -688,64 +758,188 @@ export async function collectPaginatedDataset(
 
   function checkDuration(): boolean {
     if (remainingBudgetMs() <= 0) {
-      isPartialReport = true;
-      abortReason = 'MAX_DURATION_EXCEEDED';
+      markAbort('MAX_DURATION_EXCEEDED');
       return false;
     }
     return true;
   }
 
-  async function executeWithRetry<T>(fn: (timeoutMs: number) => Promise<T>): Promise<T> {
+  function tryReserveDocumentSlots(desiredPageSize: number): { granted: number } | 'WAIT' | 'EXHAUSTED' {
+    if (finalized || isPartialReport) {
+      return 'EXHAUSTED';
+    }
+    const availableSlots = limits.maxDocuments - reservedDocumentSlots;
+    if (availableSlots > 0) {
+      const granted = Math.min(desiredPageSize, availableSlots);
+      reservedDocumentSlots += granted;
+      activeReservedQueries++;
+      return { granted };
+    }
+    if (documentsReadCount < limits.maxDocuments && activeReservedQueries > 0) {
+      return 'WAIT';
+    }
+    return 'EXHAUSTED';
+  }
+
+  function commitDocumentSlots(granted: number, actualCollected: number): void {
+    activeReservedQueries = Math.max(0, activeReservedQueries - 1);
+    if (!finalized) {
+      const safeCollected = Math.min(granted, actualCollected);
+      const unused = Math.max(0, granted - safeCollected);
+      reservedDocumentSlots = Math.max(0, reservedDocumentSlots - unused);
+    }
+    notifySlotWaiters();
+  }
+
+  function releaseReservedSlotsOnCleanError(granted: number): void {
+    activeReservedQueries = Math.max(0, activeReservedQueries - 1);
+    if (!finalized) {
+      reservedDocumentSlots = Math.max(0, reservedDocumentSlots - granted);
+    }
+    notifySlotWaiters();
+  }
+
+  function abandonReservedSlotsOnTimeout(): void {
+    // Não devolve os slots reservados quando houve timeout, pois a consulta pode seguir em execução remota
+    activeReservedQueries = Math.max(0, activeReservedQueries - 1);
+    notifySlotWaiters();
+  }
+
+  async function waitForSlotOrAbort(): Promise<void> {
+    const remMs = remainingBudgetMs();
+    if (remMs <= 0 || finalized || isPartialReport) {
+      return;
+    }
+    await new Promise<void>(resolve => {
+      let resolved = false;
+      const done = () => {
+        if (!resolved) {
+          resolved = true;
+          clearTimeout(timer);
+          resolve();
+        }
+      };
+      const timer = setTimeout(done, Math.min(25, remMs));
+      slotWaiters.push(done);
+    });
+  }
+
+  async function executeWithRetry<T>(
+    fn: (timeoutMs: number) => Promise<T>,
+    onTimeoutAbandon?: () => void
+  ): Promise<T> {
     let attempt = 0;
     while (true) {
+      if (finalized || isPartialReport) {
+        throw new PageTimeoutError('ABORTED_BEFORE_ATTEMPT');
+      }
       const rem = remainingBudgetMs();
       if (rem <= 0) {
+        timedOutPendingQueriesCount++;
+        onTimeoutAbandon?.();
         throw new PageTimeoutError('MAX_DURATION_EXCEEDED');
       }
       const effectiveTimeout = Math.min(limits.requestTimeoutMs, rem);
+      let attemptTimedOut = false;
+      const attemptPromise = fn(effectiveTimeout);
+      // Silencia eventual rejeição tardia caso o race/timeout vença antes
+      attemptPromise.catch(() => {});
+
+      let attemptTimer: NodeJS.Timeout | undefined;
       try {
-        return await fn(effectiveTimeout);
+        const result = await Promise.race([
+          attemptPromise,
+          new Promise<never>((_, reject) => {
+            attemptTimer = setTimeout(() => {
+              attemptTimedOut = true;
+              timedOutPendingQueriesCount++;
+              reject(new PageTimeoutError(`REQUEST_TIMEOUT_${effectiveTimeout}ms`));
+            }, effectiveTimeout);
+          })
+        ]);
+        if (finalized || attemptTimedOut) {
+          throw new PageTimeoutError('LATE_SETTLEMENT_DISCARDED');
+        }
+        return result;
       } catch (err) {
-        if (attempt >= limits.maxRetries) {
+        if (err instanceof PageTimeoutError) {
+          if (!attemptTimedOut && err.message.includes('tempo limite')) {
+            timedOutPendingQueriesCount++;
+          }
+          onTimeoutAbandon?.();
+        }
+        if (finalized || isPartialReport || attempt >= limits.maxRetries) {
           throw err;
         }
         attempt++;
         retriesExecuted++;
+      } finally {
+        if (attemptTimer) clearTimeout(attemptTimer);
       }
     }
   }
 
   try {
-    // Fase 1: Paginação determinística de families
+    // Fase 1: Paginação determinística de families com reserva atômica de orçamento
     let famCursor: string | null = null;
-    while (checkDuration()) {
+    while (checkDuration() && !isPartialReport) {
       if (rawFamilies.length >= limits.maxFamilies) {
-        isPartialReport = true;
-        abortReason = 'MAX_FAMILIES_REACHED';
-        break;
-      }
-      if (documentsReadCount >= limits.maxDocuments) {
-        isPartialReport = true;
-        abortReason = 'MAX_DOCUMENTS_REACHED';
+        markAbort('MAX_FAMILIES_REACHED');
         break;
       }
       const remainingFamBudget = limits.maxFamilies - rawFamilies.length;
-      const remainingDocBudget = limits.maxDocuments - documentsReadCount;
-      const nextPageSize = Math.min(limits.pageSize, remainingFamBudget, remainingDocBudget);
-      const page = await executeWithRetry(t => reader.listFamiliesPage(famCursor, nextPageSize, t));
-      pagesRead++;
-      estimatedBillableReads += page.estimatedBillableReads;
-      rawFamilies.push(...page.items);
-      documentsReadCount += page.items.length;
-
-      if (rawFamilies.length >= limits.maxFamilies && page.hasMore) {
-        isPartialReport = true;
-        abortReason = 'MAX_FAMILIES_REACHED';
+      const reservation = tryReserveDocumentSlots(Math.min(limits.pageSize, remainingFamBudget));
+      if (reservation === 'EXHAUSTED') {
+        markAbort('MAX_DOCUMENTS_REACHED');
         break;
       }
-      if (documentsReadCount >= limits.maxDocuments && page.hasMore) {
-        isPartialReport = true;
-        abortReason = 'MAX_DOCUMENTS_REACHED';
+      if (reservation === 'WAIT') {
+        await waitForSlotOrAbort();
+        continue;
+      }
+
+      const granted = reservation.granted;
+      let page: ReadOnlyPageResult<{ familyId: string; data: Record<string, unknown> }>;
+      let timedOutAttempt = false;
+      try {
+        page = await executeWithRetry(
+          t => reader.listFamiliesPage(famCursor, granted, t),
+          () => {
+            timedOutAttempt = true;
+          }
+        );
+      } catch (err) {
+        if (timedOutAttempt || err instanceof PageTimeoutError) {
+          abandonReservedSlotsOnTimeout();
+        } else {
+          releaseReservedSlotsOnCleanError(granted);
+        }
+        throw err;
+      }
+
+      if (finalized) {
+        releaseReservedSlotsOnCleanError(granted);
+        break;
+      }
+
+      const acceptedItems = page.items.slice(0, granted);
+      const truncatedLocally = page.items.length > acceptedItems.length;
+      commitDocumentSlots(granted, acceptedItems.length);
+
+      pagesRead++;
+      if (acceptedItems.length === 0) {
+        emptyQueriesCount++;
+      }
+      estimatedBillableReads += Math.max(1, page.estimatedBillableReads, acceptedItems.length);
+      rawFamilies.push(...acceptedItems);
+      documentsReadCount += acceptedItems.length;
+
+      if (rawFamilies.length >= limits.maxFamilies && (page.hasMore || truncatedLocally)) {
+        markAbort('MAX_FAMILIES_REACHED');
+        break;
+      }
+      if (documentsReadCount >= limits.maxDocuments && (page.hasMore || truncatedLocally)) {
+        markAbort('MAX_DOCUMENTS_REACHED');
         break;
       }
       if (!page.hasMore || !page.nextCursor) {
@@ -754,26 +948,58 @@ export async function collectPaginatedDataset(
       famCursor = page.nextCursor;
     }
 
-    // Fase 2: Paginação determinística de familyMemberships
+    // Fase 2: Paginação determinística de familyMemberships com reserva atômica de orçamento
     if (!isPartialReport) {
       let memCursor: string | null = null;
-      while (checkDuration()) {
-        if (documentsReadCount >= limits.maxDocuments) {
-          isPartialReport = true;
-          abortReason = 'MAX_DOCUMENTS_REACHED';
+      while (checkDuration() && !isPartialReport) {
+        const reservation = tryReserveDocumentSlots(limits.pageSize);
+        if (reservation === 'EXHAUSTED') {
+          markAbort('MAX_DOCUMENTS_REACHED');
           break;
         }
-        const remainingDocBudget = limits.maxDocuments - documentsReadCount;
-        const nextPageSize = Math.min(limits.pageSize, remainingDocBudget);
-        const page = await executeWithRetry(t => reader.listMembershipsPage(memCursor, nextPageSize, t));
-        pagesRead++;
-        estimatedBillableReads += page.estimatedBillableReads;
-        memberships.push(...page.items);
-        documentsReadCount += page.items.length;
+        if (reservation === 'WAIT') {
+          await waitForSlotOrAbort();
+          continue;
+        }
 
-        if (documentsReadCount >= limits.maxDocuments && page.hasMore) {
-          isPartialReport = true;
-          abortReason = 'MAX_DOCUMENTS_REACHED';
+        const granted = reservation.granted;
+        let page: ReadOnlyPageResult<SyntheticMembershipRecord>;
+        let timedOutAttempt = false;
+        try {
+          page = await executeWithRetry(
+            t => reader.listMembershipsPage(memCursor, granted, t),
+            () => {
+              timedOutAttempt = true;
+            }
+          );
+        } catch (err) {
+          if (timedOutAttempt || err instanceof PageTimeoutError) {
+            abandonReservedSlotsOnTimeout();
+          } else {
+            releaseReservedSlotsOnCleanError(granted);
+          }
+          throw err;
+        }
+
+        if (finalized) {
+          releaseReservedSlotsOnCleanError(granted);
+          break;
+        }
+
+        const acceptedItems = page.items.slice(0, granted);
+        const truncatedLocally = page.items.length > acceptedItems.length;
+        commitDocumentSlots(granted, acceptedItems.length);
+
+        pagesRead++;
+        if (acceptedItems.length === 0) {
+          emptyQueriesCount++;
+        }
+        estimatedBillableReads += Math.max(1, page.estimatedBillableReads, acceptedItems.length);
+        memberships.push(...acceptedItems);
+        documentsReadCount += acceptedItems.length;
+
+        if (documentsReadCount >= limits.maxDocuments && (page.hasMore || truncatedLocally)) {
+          markAbort('MAX_DOCUMENTS_REACHED');
           break;
         }
         if (!page.hasMore || !page.nextCursor) {
@@ -783,13 +1009,13 @@ export async function collectPaginatedDataset(
       }
     }
 
-    // Fase 3: Paginação de subcoleções families/{familyId}/members com concorrência estritamente limitada
+    // Fase 3: Paginação de subcoleções families/{familyId}/members com reserva síncrona atômica de orçamento
     if (!isPartialReport && rawFamilies.length > 0) {
       let idx = 0;
       const workerCount = Math.min(limits.maxConcurrency, rawFamilies.length);
 
       const worker = async () => {
-        while (!isPartialReport && checkDuration()) {
+        while (!isPartialReport && !finalized && checkDuration()) {
           const currentIdx = idx++;
           if (currentIdx >= rawFamilies.length) {
             return;
@@ -798,25 +1024,57 @@ export async function collectPaginatedDataset(
           const collectedMembers: Array<{ memberId: string; data: Record<string, unknown> }> = [];
           let mbrCursor: string | null = null;
 
-          while (!isPartialReport && checkDuration()) {
-            if (documentsReadCount >= limits.maxDocuments) {
-              isPartialReport = true;
-              abortReason = 'MAX_DOCUMENTS_REACHED';
+          while (!isPartialReport && !finalized && checkDuration()) {
+            const reservation = tryReserveDocumentSlots(limits.pageSize);
+            if (reservation === 'EXHAUSTED') {
+              markAbort('MAX_DOCUMENTS_REACHED');
+              familyMembersMap.set(fam.familyId, collectedMembers);
               return;
             }
-            const remainingDocBudget = limits.maxDocuments - documentsReadCount;
-            const nextPageSize = Math.min(limits.pageSize, remainingDocBudget);
-            const page = await executeWithRetry(t =>
-              reader.listFamilyMembersPage(fam.familyId, mbrCursor, nextPageSize, t)
-            );
-            pagesRead++;
-            estimatedBillableReads += page.estimatedBillableReads;
-            collectedMembers.push(...page.items);
-            documentsReadCount += page.items.length;
+            if (reservation === 'WAIT') {
+              await waitForSlotOrAbort();
+              continue;
+            }
 
-            if (documentsReadCount >= limits.maxDocuments && page.hasMore) {
-              isPartialReport = true;
-              abortReason = 'MAX_DOCUMENTS_REACHED';
+            const granted = reservation.granted;
+            let page: ReadOnlyPageResult<{ memberId: string; data: Record<string, unknown> }>;
+            let timedOutAttempt = false;
+            try {
+              page = await executeWithRetry(
+                t => reader.listFamilyMembersPage(fam.familyId, mbrCursor, granted, t),
+                () => {
+                  timedOutAttempt = true;
+                }
+              );
+            } catch (err) {
+              if (timedOutAttempt || err instanceof PageTimeoutError) {
+                abandonReservedSlotsOnTimeout();
+              } else {
+                releaseReservedSlotsOnCleanError(granted);
+              }
+              familyMembersMap.set(fam.familyId, collectedMembers);
+              throw err;
+            }
+
+            if (finalized) {
+              releaseReservedSlotsOnCleanError(granted);
+              return;
+            }
+
+            const acceptedItems = page.items.slice(0, granted);
+            const truncatedLocally = page.items.length > acceptedItems.length;
+            commitDocumentSlots(granted, acceptedItems.length);
+
+            pagesRead++;
+            if (acceptedItems.length === 0) {
+              emptyQueriesCount++;
+            }
+            estimatedBillableReads += Math.max(1, page.estimatedBillableReads, acceptedItems.length);
+            collectedMembers.push(...acceptedItems);
+            documentsReadCount += acceptedItems.length;
+
+            if (documentsReadCount >= limits.maxDocuments && (page.hasMore || truncatedLocally)) {
+              markAbort('MAX_DOCUMENTS_REACHED');
               familyMembersMap.set(fam.familyId, collectedMembers);
               return;
             }
@@ -829,45 +1087,68 @@ export async function collectPaginatedDataset(
         }
       };
 
-      await Promise.all(Array.from({ length: workerCount }, () => worker()));
+      const settledWorkers = await Promise.allSettled(
+        Array.from({ length: workerCount }, () => worker())
+      );
+      const firstRejected = settledWorkers.find(
+        (r): r is PromiseRejectedResult => r.status === 'rejected'
+      );
+      if (firstRejected) {
+        throw firstRejected.reason;
+      }
     }
   } catch (err) {
-    isPartialReport = true;
     if (err instanceof PageTimeoutError) {
-      abortReason = err.message.includes('MAX_DURATION_EXCEEDED') ? 'MAX_DURATION_EXCEEDED' : 'PAGE_TIMEOUT';
+      markAbort(
+        err.message.includes('MAX_DURATION_EXCEEDED') ? 'MAX_DURATION_EXCEEDED' : 'PAGE_TIMEOUT'
+      );
     } else {
-      abortReason = 'READ_ERROR';
+      markAbort('READ_ERROR');
     }
+  } finally {
+    finalized = true;
+    notifySlotWaiters();
   }
 
   const finishedMs = Date.now();
+  const totalEstimatedBillableReads =
+    estimatedBillableReads + retriesExecuted + timedOutPendingQueriesCount;
+
   const families: SyntheticFamilyRecord[] = rawFamilies.map(f => ({
     familyId: f.familyId,
     data: f.data,
     members: familyMembersMap.get(f.familyId) || []
   }));
 
+  const frozenLimits = Object.freeze({ ...limits });
+  const frozenMetrics: CollectionExecutionMetrics = Object.freeze({
+    collectionStartedAt,
+    collectionFinishedAt: new Date(finishedMs).toISOString(),
+    durationMs: Math.max(0, finishedMs - startedMs),
+    consistencyWindowModel: 'NON_ATOMIC_PAGINATED_READ_ONLY_SNAPSHOT',
+    temporalConsistencyCaveat:
+      'Varredura paginada read-only não constitui snapshot atômico global entre coleções. ' +
+      'Documentos alterados durante a janela de leitura podem gerar divergência transitória e exigem revalidação pontual antes de qualquer remediação.',
+    pagesRead,
+    emptyQueriesCount,
+    documentsReadCount,
+    estimatedBillableReads: totalEstimatedBillableReads,
+    billableReadsEstimationCaveat:
+      'Estimativa local aproximada (NÃO equivale ao faturamento oficial do GCP): cada página vazia gera ao menos 1 leitura faturável no Firestore e cada retry/timeout pode ter consumido leituras adicionais no backend.',
+    retriesExecuted,
+    timedOutPendingQueriesCount,
+    maxConcurrencyRecommendedForFirstRealAudit: 1,
+    limitsApplied: frozenLimits,
+    isPartialReport,
+    abortReason,
+    deployBlockingReason: isPartialReport
+      ? `Relatório parcial (${abortReason}): proibido aprovar deploy de Security Rules com base em auditoria incompleta.`
+      : null
+  });
+
   return {
     dataset: { families, memberships },
-    metrics: {
-      collectionStartedAt,
-      collectionFinishedAt: new Date(finishedMs).toISOString(),
-      durationMs: Math.max(0, finishedMs - startedMs),
-      consistencyWindowModel: 'NON_ATOMIC_PAGINATED_READ_ONLY_SNAPSHOT',
-      temporalConsistencyCaveat:
-        'Varredura paginada read-only não constitui snapshot atômico global entre coleções. ' +
-        'Documentos alterados durante a janela de leitura podem gerar divergência transitória e exigem revalidação pontual antes de qualquer remediação.',
-      pagesRead,
-      documentsReadCount,
-      estimatedBillableReads,
-      retriesExecuted,
-      limitsApplied: limits,
-      isPartialReport,
-      abortReason,
-      deployBlockingReason: isPartialReport
-        ? `Relatório parcial (${abortReason}): proibido aprovar deploy de Security Rules com base em auditoria incompleta.`
-        : null
-    }
+    metrics: frozenMetrics
   };
 }
 
@@ -875,18 +1156,23 @@ export async function collectPaginatedDataset(
 // 3. Blocos D & E — Validação Estrita de Alvo e Autorização Remota G3-B (Fail-Closed no G3-A)
 // ---------------------------------------------------------------------------
 
+export type RemoteAuthorizationSignatureAlgorithm = 'ED25519' | 'HMAC-SHA256';
+
 export interface RemoteAuthorizationContract {
   readonly authorizationId: string;
   readonly projectId: string;
   readonly databaseId: string;
   readonly purpose: string;
   readonly collectionScope: readonly string[];
+  /** Identidade emissora/aprovadora, obrigatoriamente distinta da executora. */
+  readonly issuerIdentity: string;
+  /** Identidade executora esperada no runtime (ex.: casajunto-ro-auditor@...). */
   readonly expectedAdminIdentity: string;
   readonly issuedAt: string;
   readonly expiresAt: string;
   readonly executionId: string;
   readonly codeVersion: string;
-  readonly signatureAlgorithm: 'HMAC-SHA256';
+  readonly signatureAlgorithm: RemoteAuthorizationSignatureAlgorithm;
   readonly signature: string;
 }
 
@@ -894,14 +1180,69 @@ export interface RemoteAuthorizationVerifier {
   verifySignature(contract: RemoteAuthorizationContract): Promise<boolean> | boolean;
 }
 
+export interface RemoteCustomRoleDefinition {
+  readonly roleName: string;
+  readonly includedPermissions: readonly string[];
+  readonly stage?: string;
+}
+
+export type IamEvidenceReliability =
+  | 'AUTHORITATIVE_POLICY_EVALUATOR'
+  | 'DECLARED_UNVERIFIED'
+  | 'INCONCLUSIVE'
+  | 'UNKNOWN';
+
+export type IamDatabaseConditionState =
+  | 'SCOPED_TO_CANONICAL_DATABASE'
+  | 'UNBOUNDED'
+  | 'MISMATCH'
+  | 'UNKNOWN';
+
 export interface RemoteRuntimeIdentityResult {
   readonly activePrincipal: string;
-  readonly effectiveRoles: readonly string[];
   readonly verifiedViaExternalRuntime: boolean;
+  readonly evidenceSource: string;
+  readonly evidenceReliability: IamEvidenceReliability;
+  readonly effectiveRoles: readonly string[];
+  readonly inheritedRoles?: readonly string[];
+  readonly customRoleDefinitions?: readonly RemoteCustomRoleDefinition[];
+  readonly effectivePermissions: readonly string[];
+  readonly hasUnknownOrInconclusivePermissions?: boolean;
+  readonly iamConditionVerified: boolean;
+  readonly iamConditionState: IamDatabaseConditionState;
+  readonly scopedDatabaseId?: string;
 }
 
 export interface RemoteRuntimePreflightChecker {
   inspectActiveRuntimeIdentity(): Promise<RemoteRuntimeIdentityResult>;
+}
+
+export interface SingleUseReservationInput {
+  readonly executionId: string;
+  readonly authorizationId: string;
+  readonly issuerIdentity: string;
+  readonly expectedAdminIdentity: string;
+  readonly expiresAt: string;
+}
+
+export type SingleUseStoreKind =
+  | 'EXTERNAL_PERSISTENT_CAS_STORE'
+  | 'LOCAL_TEST_PERSISTENT_MOCK_STORE'
+  | 'EPHEMERAL_IN_MEMORY_ONLY';
+
+export interface SingleUseReservationResult {
+  readonly reserved: boolean;
+  readonly storeKind: SingleUseStoreKind;
+  readonly persistenceVerified: boolean;
+}
+
+/**
+ * Contrato de armazenamento externo persistente e atômico (CAS) para proteção anti-replay single-use.
+ * IMPORTANTE (G3-B Blocker): a SA auditora read-only NÃO possui permissão de escrita no Firestore,
+ * portanto este store DEVE residir fora do Firestore auditado (ex.: banco/cofre externo inacessível à SA auditora).
+ */
+export interface SingleUseExecutionStore {
+  reserveSingleUseExecution(input: SingleUseReservationInput): Promise<SingleUseReservationResult>;
 }
 
 function canonicalContractSigningPayload(contract: Omit<RemoteAuthorizationContract, 'signature'>): string {
@@ -911,6 +1252,7 @@ function canonicalContractSigningPayload(contract: Omit<RemoteAuthorizationContr
     databaseId: contract.databaseId,
     purpose: contract.purpose,
     collectionScope: [...contract.collectionScope].sort(),
+    issuerIdentity: contract.issuerIdentity,
     expectedAdminIdentity: contract.expectedAdminIdentity,
     issuedAt: contract.issuedAt,
     expiresAt: contract.expiresAt,
@@ -934,6 +1276,9 @@ export function createHmacAuthorizationVerifier(
 ): RemoteAuthorizationVerifier {
   return {
     verifySignature(contract: RemoteAuthorizationContract): boolean {
+      if (contract.signatureAlgorithm !== 'HMAC-SHA256') {
+        return false;
+      }
       const secretBuf = typeof signingSecret === 'string' ? Buffer.from(signingSecret, 'utf8') : signingSecret;
       if (secretBuf.length < 16 || !/^[a-f0-9]{64}$/i.test(contract.signature)) {
         return false;
@@ -950,8 +1295,43 @@ export function createHmacAuthorizationVerifier(
   };
 }
 
+export function createEd25519AuthorizationProofSignature(
+  contractWithoutSig: Omit<RemoteAuthorizationContract, 'signature'>,
+  privateKey: KeyLike | string | Buffer
+): string {
+  const payload = Buffer.from(canonicalContractSigningPayload(contractWithoutSig), 'utf8');
+  return cryptoSign(null, payload, privateKey).toString('base64');
+}
+
+export function createEd25519AuthorizationVerifier(
+  publicKey: KeyLike | string | Buffer
+): RemoteAuthorizationVerifier {
+  return {
+    verifySignature(contract: RemoteAuthorizationContract): boolean {
+      if (contract.signatureAlgorithm !== 'ED25519') {
+        return false;
+      }
+      if (typeof contract.signature !== 'string' || contract.signature.trim().length === 0) {
+        return false;
+      }
+      try {
+        const sigBuf = Buffer.from(contract.signature, 'base64');
+        if (sigBuf.length === 0) {
+          return false;
+        }
+        const { signature: _sig, ...rest } = contract;
+        const payload = Buffer.from(canonicalContractSigningPayload(rest), 'utf8');
+        return cryptoVerify(null, payload, publicKey, sigBuf);
+      } catch {
+        return false;
+      }
+    }
+  };
+}
+
 /**
- * Valida contrato de autorização remota + alvo canônico SEM inicializar SDK, credenciais ou rede.
+ * Valida contrato de autorização remota + alvo canônico + separação emissor/executor
+ * SEM inicializar SDK, credenciais ou rede.
  */
 export async function validateRemoteAuthorizationContract(params: {
   contract: RemoteAuthorizationContract | null | undefined;
@@ -1000,6 +1380,7 @@ export async function validateRemoteAuthorizationContract(params: {
     'projectId',
     'databaseId',
     'purpose',
+    'issuerIdentity',
     'expectedAdminIdentity',
     'issuedAt',
     'expiresAt',
@@ -1016,6 +1397,14 @@ export async function validateRemoteAuthorizationContract(params: {
         `Campo obrigatório do contrato ausente ou vazio: ${String(field)}.`
       );
     }
+  }
+
+  // Separação rigorosa entre emissor da autorização e identidade executora (proíbe autoautorização)
+  if (c.issuerIdentity.trim().toLowerCase() === c.expectedAdminIdentity.trim().toLowerCase()) {
+    throw new RemoteExecutionNotAuthorizedError(
+      'ISSUER_EXECUTOR_SEPARATION_VIOLATION',
+      'issuerIdentity não pode ser igual a expectedAdminIdentity (proibida autoautorização da SA executora).'
+    );
   }
 
   // 3. Validação estrita de Target (Project ID & Named Database ID canônicos)
@@ -1052,9 +1441,11 @@ export async function validateRemoteAuthorizationContract(params: {
       'collectionScope deve declarar explicitamente as coleções read-only permitidas.'
     );
   }
-  const allowedScopeSet = new Set<string>(ALLOWED_REMOTE_AUDIT_COLLECTION_SCOPE);
   for (const scopeItem of c.collectionScope) {
-    if (typeof scopeItem !== 'string' || !allowedScopeSet.has(scopeItem)) {
+    if (
+      typeof scopeItem !== 'string' ||
+      !(ALLOWED_REMOTE_AUDIT_COLLECTION_SCOPE as readonly string[]).includes(scopeItem)
+    ) {
       throw new RemoteExecutionNotAuthorizedError(
         'SCOPE_MISMATCH',
         `Escopo de coleção fora da política mínima read-only: "${String(scopeItem)}".`
@@ -1092,8 +1483,11 @@ export async function validateRemoteAuthorizationContract(params: {
     );
   }
 
-  // 6. Verificação criptográfica da assinatura
-  if (c.signatureAlgorithm !== 'HMAC-SHA256' || !params.verifier) {
+  // 6. Verificação criptográfica da assinatura (ED25519 ou HMAC-SHA256 com verificador externo)
+  if (
+    (c.signatureAlgorithm !== 'ED25519' && c.signatureAlgorithm !== 'HMAC-SHA256') ||
+    !params.verifier
+  ) {
     throw new RemoteExecutionNotAuthorizedError(
       'INVALID_SIGNATURE',
       'Verificador criptográfico ausente ou algoritmo de assinatura não suportado.'
@@ -1109,7 +1503,59 @@ export async function validateRemoteAuthorizationContract(params: {
 }
 
 /**
- * Pré-voo de identidade e IAM para futuro G3-B (testável por mock no G3-A; NUNCA invoca GCP real no G3-A).
+ * Garante uso único persistente via store externo CAS antes de qualquer execução remota (G3-B).
+ * Rejeita stores apenas em memória ou inexistentes.
+ */
+export async function validateAndConsumeSingleUseAuthorization(params: {
+  contract: RemoteAuthorizationContract;
+  singleUseStore: SingleUseExecutionStore | null | undefined;
+}): Promise<void> {
+  if (!params.singleUseStore) {
+    throw new RemoteExecutionNotAuthorizedError(
+      'REPLAY_STORE_REQUIRED',
+      'Store persistente externo (CAS) obrigatório para autorização single-use; proteção apenas em memória de processo não é aceita.'
+    );
+  }
+
+  const reservation = await params.singleUseStore.reserveSingleUseExecution({
+    executionId: params.contract.executionId,
+    authorizationId: params.contract.authorizationId,
+    issuerIdentity: params.contract.issuerIdentity,
+    expectedAdminIdentity: params.contract.expectedAdminIdentity,
+    expiresAt: params.contract.expiresAt
+  });
+
+  if (
+    !reservation ||
+    !reservation.persistenceVerified ||
+    reservation.storeKind === 'EPHEMERAL_IN_MEMORY_ONLY'
+  ) {
+    throw new RemoteExecutionNotAuthorizedError(
+      'REPLAY_STORE_REQUIRED',
+      'Store anti-replay não garante persistência entre reinicializações (falha fechada).'
+    );
+  }
+
+  if (!reservation.reserved) {
+    throw new RemoteExecutionNotAuthorizedError(
+      'REPLAY_EXECUTION_ID',
+      `executionId "${params.contract.executionId}" já consumido anteriormente (proteção persistente contra replay).`
+    );
+  }
+}
+
+function isAllowedReadOnlyIamPermission(permission: string): boolean {
+  return (ALLOWED_IAM_READONLY_PERMISSIONS as readonly string[]).includes(permission);
+}
+
+function isCustomRoleName(roleName: string): boolean {
+  return roleName.includes('/roles/') || roleName.startsWith('projects/') || roleName.startsWith('organizations/');
+}
+
+/**
+ * Pré-voo estrito de identidade e permissões IAM efetivas para futuro G3-B (testável por mock no G3-A; NUNCA invoca GCP real no G3-A).
+ * Falha fechado para papéis customizados não expandidos, permissões de escrita/admin, herança indevida,
+ * condições IAM irrestritas e evidências desconhecidas ou inconclusivas.
  */
 export async function validateRemoteRuntimeIamPreflight(params: {
   contract: RemoteAuthorizationContract;
@@ -1123,49 +1569,131 @@ export async function validateRemoteRuntimeIamPreflight(params: {
     );
   }
 
-  const forbiddenWriteRoles = [
+  if (
+    identity.evidenceReliability !== 'AUTHORITATIVE_POLICY_EVALUATOR' ||
+    typeof identity.evidenceSource !== 'string' ||
+    identity.evidenceSource.trim().length === 0 ||
+    identity.hasUnknownOrInconclusivePermissions === true
+  ) {
+    throw new RemoteExecutionNotAuthorizedError(
+      'IAM_PREFLIGHT_REJECTED',
+      `Evidência de permissões IAM ausente, não autoritativa ou inconclusiva (${identity.evidenceReliability}).`
+    );
+  }
+
+  if (
+    !identity.iamConditionVerified ||
+    identity.iamConditionState !== 'SCOPED_TO_CANONICAL_DATABASE' ||
+    identity.scopedDatabaseId !== CANONICAL_DATABASE_ID
+  ) {
+    throw new RemoteExecutionNotAuthorizedError(
+      'IAM_PREFLIGHT_REJECTED',
+      `Condição IAM/escopo de banco não restrito ao banco canônico "${CANONICAL_DATABASE_ID}" (estado: ${identity.iamConditionState}).`
+    );
+  }
+
+  const allRoles = [...identity.effectiveRoles, ...(identity.inheritedRoles ?? [])];
+  if (allRoles.length === 0) {
+    throw new RemoteExecutionNotAuthorizedError(
+      'IAM_PREFLIGHT_REJECTED',
+      'Identidade de auditoria sem nenhum papel IAM efetivo ou herdado declarado.'
+    );
+  }
+
+  const forbiddenBroadOrWriteRoles = [
     'roles/owner',
     'roles/editor',
     'roles/datastore.owner',
     'roles/datastore.user',
-    'roles/firebase.admin'
+    'roles/datastore.importExportAdmin',
+    'roles/datastore.indexAdmin',
+    'roles/firebase.admin',
+    'roles/firebase.developAdmin',
+    'roles/firebaseauth.admin',
+    'roles/iam.securityAdmin',
+    'roles/iam.serviceAccountTokenCreator'
   ];
-  for (const role of identity.effectiveRoles) {
-    if (forbiddenWriteRoles.includes(role)) {
+
+  for (const role of allRoles) {
+    if (
+      forbiddenBroadOrWriteRoles.includes(role) ||
+      role.startsWith('roles/iam.') ||
+      role.endsWith('.admin') ||
+      role.endsWith('.owner') ||
+      role.endsWith('.editor')
+    ) {
       throw new RemoteExecutionNotAuthorizedError(
         'IAM_PREFLIGHT_REJECTED',
-        `Identidade de auditoria possui papel amplo/escrita proibido pelo menor privilégio: ${role}.`
+        `Identidade possui papel amplo, herdado ou de escrita proibido pelo menor privilégio: ${role}.`
+      );
+    }
+
+    if (isCustomRoleName(role)) {
+      const customDef = identity.customRoleDefinitions?.find(d => d.roleName === role);
+      if (!customDef || !Array.isArray(customDef.includedPermissions) || customDef.includedPermissions.length === 0) {
+        throw new RemoteExecutionNotAuthorizedError(
+          'IAM_PREFLIGHT_REJECTED',
+          `Custom role "${role}" rejeitada: definição explícita de includedPermissions ausente (prefixo não basta).`
+        );
+      }
+      for (const perm of customDef.includedPermissions) {
+        if (!isAllowedReadOnlyIamPermission(perm)) {
+          throw new RemoteExecutionNotAuthorizedError(
+            'IAM_PREFLIGHT_REJECTED',
+            `Custom role "${role}" contém permissão fora da allowlist estrita read-only: "${perm}".`
+          );
+        }
+      }
+    } else if (role !== 'roles/datastore.viewer') {
+      throw new RemoteExecutionNotAuthorizedError(
+        'IAM_PREFLIGHT_REJECTED',
+        `Papel IAM "${role}" não reconhecido na allowlist estrita read-only.`
       );
     }
   }
 
-  const hasReadRole = identity.effectiveRoles.some(
-    r => r === 'roles/datastore.viewer' || r.startsWith('projects/trusty-coder-386311/roles/')
-  );
-  if (!hasReadRole) {
+  if (!Array.isArray(identity.effectivePermissions) || identity.effectivePermissions.length === 0) {
     throw new RemoteExecutionNotAuthorizedError(
       'IAM_PREFLIGHT_REJECTED',
-      'Identidade de auditoria não possui permissão explícita de leitura mínima (roles/datastore.viewer ou custom role read-only).'
+      'effectivePermissions ausente ou vazio na evidência de preflight IAM.'
     );
+  }
+
+  for (const perm of identity.effectivePermissions) {
+    if (typeof perm !== 'string' || !isAllowedReadOnlyIamPermission(perm)) {
+      throw new RemoteExecutionNotAuthorizedError(
+        'IAM_PREFLIGHT_REJECTED',
+        `Permissão efetiva fora da allowlist estrita read-only (possível escrita/admin/wildcard): "${String(perm)}".`
+      );
+    }
+  }
+
+  for (const requiredPerm of REQUIRED_IAM_READONLY_PERMISSIONS) {
+    if (!identity.effectivePermissions.includes(requiredPerm)) {
+      throw new RemoteExecutionNotAuthorizedError(
+        'IAM_PREFLIGHT_REJECTED',
+        `Permissão mínima de leitura ausente nas permissões efetivas: "${requiredPerm}".`
+      );
+    }
   }
 
   return identity;
 }
 
 /**
- * Adaptador remoto administrativo estritamente DESABILITADO no gate B.5.5-PRE-PILOT-G3-A.
- * Sempre falha fechado com REMOTE_EXECUTION_NOT_AUTHORIZED ANTES de inicializar cliente remoto,
- * obter credenciais ou realizar chamadas de rede.
+ * Adaptador remoto administrativo estritamente DESABILITADO no gate B.5.5-PRE-PILOT-G3-A / G3-A-HF1.
+ * O bloqueio incondicional REMOTE_EXECUTION_ENABLED === false ocorre ANTES de qualquer chamada externa,
+ * verificador de assinatura, preflight IAM/identidade, store anti-replay, credenciais, SDK ou rede.
  */
 export class RemoteReadOnlyMembershipAuditAdapter {
   public static readonly gateStatus = 'DISABLED_IN_G3A' as const;
   public static readonly remoteExecutionEnabled = REMOTE_EXECUTION_ENABLED;
-  private static readonly consumedExecutionIds = new Set<string>();
 
   public static async executeAuthorizedRemoteAudit(params: {
     contract?: RemoteAuthorizationContract | null;
     verifier?: RemoteAuthorizationVerifier | null;
     preflightChecker?: RemoteRuntimePreflightChecker;
+    singleUseStore?: SingleUseExecutionStore | null;
     expectedCodeVersion?: string;
     rawInputFlags?: Record<string, unknown>;
     env?: NodeJS.ProcessEnv;
@@ -1173,7 +1701,16 @@ export class RemoteReadOnlyMembershipAuditAdapter {
     onCredentialLoadAttempted?: () => void;
     onNetworkCallAttempted?: () => void;
   }): Promise<never> {
-    // Primeiro valida flags/contrato/alvo/assinatura (se houver) para nunca aceitar bypass simples
+    // Bloqueio incondicional do Gate G3-A na primeira linha:
+    // NUNCA invoca verificador externo, preflight, store anti-replay, credenciais, SDK ou rede.
+    if (!REMOTE_EXECUTION_ENABLED || !this.remoteExecutionEnabled) {
+      throw new RemoteExecutionNotAuthorizedError(
+        'GATE_G3A_REMOTE_DISABLED',
+        'Execução remota estritamente não autorizada no gate B.5.5-PRE-PILOT-G3-A (REMOTE_EXECUTION_NOT_AUTHORIZED).'
+      );
+    }
+
+    // Pipeline abaixo é estrutural para futuro gate G3-B e 100% inatingível enquanto REMOTE_EXECUTION_ENABLED === false
     await validateRemoteAuthorizationContract({
       contract: params.contract,
       verifier: params.verifier,
@@ -1182,11 +1719,11 @@ export class RemoteReadOnlyMembershipAuditAdapter {
       env: params.env
     });
 
-    if (params.contract && this.consumedExecutionIds.has(params.contract.executionId)) {
-      throw new RemoteExecutionNotAuthorizedError(
-        'REPLAY_EXECUTION_ID',
-        'executionId já utilizado anteriormente (proteção contra replay).'
-      );
+    if (params.contract) {
+      await validateAndConsumeSingleUseAuthorization({
+        contract: params.contract,
+        singleUseStore: params.singleUseStore
+      });
     }
 
     if (params.preflightChecker && params.contract) {
@@ -1196,15 +1733,6 @@ export class RemoteReadOnlyMembershipAuditAdapter {
       });
     }
 
-    // Bloqueio incondicional do Gate G3-A: NUNCA inicializa cliente, NUNCA carrega credenciais, NUNCA faz rede.
-    if (!this.remoteExecutionEnabled) {
-      throw new RemoteExecutionNotAuthorizedError(
-        'GATE_G3A_REMOTE_DISABLED',
-        'Execução remota estritamente não autorizada no gate B.5.5-PRE-PILOT-G3-A (REMOTE_EXECUTION_NOT_AUTHORIZED).'
-      );
-    }
-
-    // Inatingível em G3-A
     params.onCredentialLoadAttempted?.();
     params.onClientInitAttempted?.();
     params.onNetworkCallAttempted?.();

@@ -1385,14 +1385,14 @@ for (const s of g2Hf1Suite.scenarios) {
   }
 }
 
-// 92. CASA JUNTO — B.5.5-PRE-PILOT-G3-A: AUDITORIA READ-ONLY PAGINADA, LIMITES DE CUSTO & PARIDADE RULES NO EMULATOR (5 CENÁRIOS: G3A-EMU-01..G3A-EMU-05)
-console.log('\n--- GRUPO 92: PRE-PILOT-G3-A — AUDITORIA READ-ONLY PAGINADA & PARIDADE RULES NO EMULATOR (5 CENÁRIOS) ---');
+// 92. CASA JUNTO — B.5.5-PRE-PILOT-G3-A + HF1: AUDITORIA READ-ONLY PAGINADA, LIMITES DE CUSTO & PARIDADE RULES NO EMULATOR (6 CENÁRIOS: G3A-EMU-01..G3A-EMU-06)
+console.log('\n--- GRUPO 92: PRE-PILOT-G3-A + HF1 — AUDITORIA READ-ONLY PAGINADA & PARIDADE RULES NO EMULATOR (6 CENÁRIOS) ---');
 const g3aSuite = await runPrePilotRemoteAuditG3AEmulatorTests();
 console.log(`PRE-PILOT G3-A STATUS: ${g3aSuite.status}`);
 console.log(`PRE-PILOT G3-A DIAGNOSTIC: ${g3aSuite.summary}`);
 if (g3aSuite.status === 'BLOCKED') {
-  totalBlocked += 5;
-  console.log('[⚠ BLOCKED] 5 cenários Pre-Pilot G3-A bloqueados por indisponibilidade dos emuladores Auth/Firestore.');
+  totalBlocked += 6;
+  console.log('[⚠ BLOCKED] 6 cenários Pre-Pilot G3-A bloqueados por indisponibilidade dos emuladores Auth/Firestore.');
 }
 for (const s of g3aSuite.scenarios) {
   if (s.status === 'PASS') {
