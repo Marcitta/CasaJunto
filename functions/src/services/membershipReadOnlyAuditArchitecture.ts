@@ -99,7 +99,11 @@ export type RemoteRejectionReasonCode =
   | 'EMULATOR_CONFIG_IN_REMOTE_MODE'
   | 'IAM_PREFLIGHT_REJECTED'
   | 'REPLAY_EXECUTION_ID'
-  | 'REPLAY_STORE_REQUIRED';
+  | 'REPLAY_STORE_REQUIRED'
+  | 'CODE_PROVENANCE_REJECTED'
+  | 'CAS_RESERVATION_AMBIGUOUS_OR_UNAVAILABLE'
+  | 'CAS_BUCKET_MISMATCH'
+  | 'LIMITS_EXCEED_POLICY_CEILING';
 
 export class RemoteExecutionNotAuthorizedError extends Error {
   public readonly code = 'REMOTE_EXECUTION_NOT_AUTHORIZED' as const;
@@ -176,12 +180,13 @@ export interface ReadOnlyPageResult<T> {
 }
 
 export interface ReadOnlyReaderMetadata {
-  readerType: 'synthetic' | 'emulator';
+  readerType: 'synthetic' | 'emulator' | 'remote_operational';
   projectId: string;
   databaseId: string;
   targetVerificationStage:
     | 'LOCAL_CONFIG_ONLY'
-    | 'LOCAL_EMULATOR_INSTANCE_VERIFIED';
+    | 'LOCAL_EMULATOR_INSTANCE_VERIFIED'
+    | 'REMOTE_OPERATIONAL_READ_ONLY_VERIFIED';
   emulatorEndpoint?: string;
 }
 
@@ -216,6 +221,8 @@ export interface AuditExecutionLimits {
   requestTimeoutMs?: number;
   maxConcurrency?: number;
   maxRetries?: number;
+  maxQueries?: number;
+  maxAttempts?: number;
 }
 
 export interface ResolvedAuditExecutionLimits {
@@ -226,12 +233,31 @@ export interface ResolvedAuditExecutionLimits {
   requestTimeoutMs: number;
   maxConcurrency: number;
   maxRetries: number;
+  maxQueries: number;
+  maxAttempts: number;
 }
+
+/**
+ * Limites conservadores obrigatórios para a primeira auditoria real (Bloco H / G3-B.1A).
+ */
+export const RECOMMENDED_FIRST_REAL_AUDIT_LIMITS: ResolvedAuditExecutionLimits = Object.freeze({
+  pageSize: 100,
+  maxDocuments: 5000,
+  maxFamilies: 1000,
+  maxDurationMs: 60000,
+  requestTimeoutMs: 10000,
+  maxConcurrency: 1,
+  maxRetries: 1,
+  maxQueries: 250,
+  maxAttempts: 350
+});
 
 export type AuditAbortReason =
   | 'NONE'
   | 'MAX_DOCUMENTS_REACHED'
   | 'MAX_FAMILIES_REACHED'
+  | 'MAX_QUERIES_REACHED'
+  | 'MAX_ATTEMPTS_REACHED'
   | 'MAX_DURATION_EXCEEDED'
   | 'PAGE_TIMEOUT'
   | 'READ_ERROR';
@@ -243,6 +269,8 @@ export interface CollectionExecutionMetrics {
   readonly consistencyWindowModel: 'NON_ATOMIC_PAGINATED_READ_ONLY_SNAPSHOT';
   readonly temporalConsistencyCaveat: string;
   readonly pagesRead: number;
+  readonly queriesExecuted: number;
+  readonly attemptsExecuted: number;
   readonly emptyQueriesCount: number;
   readonly documentsReadCount: number;
   readonly estimatedBillableReads: number;
@@ -264,6 +292,8 @@ export function resolveAuditExecutionLimits(limits?: AuditExecutionLimits): Reso
   const requestTimeoutMs = clampInt(limits?.requestTimeoutMs ?? 10000, 10, 120000, 'requestTimeoutMs');
   const maxConcurrency = clampInt(limits?.maxConcurrency ?? DEFAULT_AUDIT_MAX_CONCURRENCY, 1, 5, 'maxConcurrency');
   const maxRetries = clampInt(limits?.maxRetries ?? 2, 0, 3, 'maxRetries');
+  const maxQueries = clampInt(limits?.maxQueries ?? 10000, 1, 100000, 'maxQueries');
+  const maxAttempts = clampInt(limits?.maxAttempts ?? 20000, 1, 200000, 'maxAttempts');
   return {
     pageSize,
     maxDocuments,
@@ -271,7 +301,9 @@ export function resolveAuditExecutionLimits(limits?: AuditExecutionLimits): Reso
     maxDurationMs,
     requestTimeoutMs,
     maxConcurrency,
-    maxRetries
+    maxRetries,
+    maxQueries,
+    maxAttempts
   };
 }
 
@@ -562,6 +594,15 @@ class PageTimeoutError extends Error {
   }
 }
 
+class MaxQuotaAbortError extends Error {
+  public readonly reason: 'MAX_QUERIES_REACHED' | 'MAX_ATTEMPTS_REACHED';
+  constructor(reason: 'MAX_QUERIES_REACHED' | 'MAX_ATTEMPTS_REACHED', message: string) {
+    super(message);
+    this.name = 'MaxQuotaAbortError';
+    this.reason = reason;
+  }
+}
+
 async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
   let timedOut = false;
@@ -721,6 +762,8 @@ export async function collectPaginatedDataset(
   const collectionStartedAt = new Date(startedMs).toISOString();
 
   let pagesRead = 0;
+  let queriesExecuted = 0;
+  let attemptsExecuted = 0;
   let emptyQueriesCount = 0;
   let documentsReadCount = 0;
   let reservedDocumentSlots = 0;
@@ -828,11 +871,21 @@ export async function collectPaginatedDataset(
     fn: (timeoutMs: number) => Promise<T>,
     onTimeoutAbandon?: () => void
   ): Promise<T> {
+    if (queriesExecuted >= limits.maxQueries) {
+      throw new MaxQuotaAbortError('MAX_QUERIES_REACHED', `Limite maxQueries (${limits.maxQueries}) atingido.`);
+    }
+    queriesExecuted++;
+
     let attempt = 0;
     while (true) {
       if (finalized || isPartialReport) {
         throw new PageTimeoutError('ABORTED_BEFORE_ATTEMPT');
       }
+      if (attemptsExecuted >= limits.maxAttempts) {
+        throw new MaxQuotaAbortError('MAX_ATTEMPTS_REACHED', `Limite maxAttempts (${limits.maxAttempts}) atingido.`);
+      }
+      attemptsExecuted++;
+
       const rem = remainingBudgetMs();
       if (rem <= 0) {
         timedOutPendingQueriesCount++;
@@ -1098,7 +1151,9 @@ export async function collectPaginatedDataset(
       }
     }
   } catch (err) {
-    if (err instanceof PageTimeoutError) {
+    if (err instanceof MaxQuotaAbortError) {
+      markAbort(err.reason);
+    } else if (err instanceof PageTimeoutError) {
       markAbort(
         err.message.includes('MAX_DURATION_EXCEEDED') ? 'MAX_DURATION_EXCEEDED' : 'PAGE_TIMEOUT'
       );
@@ -1130,11 +1185,13 @@ export async function collectPaginatedDataset(
       'Varredura paginada read-only não constitui snapshot atômico global entre coleções. ' +
       'Documentos alterados durante a janela de leitura podem gerar divergência transitória e exigem revalidação pontual antes de qualquer remediação.',
     pagesRead,
+    queriesExecuted,
+    attemptsExecuted,
     emptyQueriesCount,
     documentsReadCount,
     estimatedBillableReads: totalEstimatedBillableReads,
     billableReadsEstimationCaveat:
-      'Estimativa local aproximada (NÃO equivale ao faturamento oficial do GCP): cada página vazia gera ao menos 1 leitura faturável no Firestore e cada retry/timeout pode ter consumido leituras adicionais no backend.',
+      'Estimativa local aproximada (NÃO equivale ao faturamento oficial do GCP, não cancela trabalho remoto em caso de timeout e deve ser reconciliada no Billing/Monitoring oficial do GCP).',
     retriesExecuted,
     timedOutPendingQueriesCount,
     maxConcurrencyRecommendedForFirstRealAudit: 1,
@@ -1809,11 +1866,11 @@ export interface PrivacyAndPseudonymizationPolicy {
 export interface SecurityRulesImpactReport {
   reportVersion: 'G3A-IMPACT-1.0';
   generatedAt: string;
-  mode: 'synthetic' | 'emulator';
+  mode: 'synthetic' | 'emulator' | 'remote_operational';
   projectId: string;
   databaseId: string;
   targetVerificationStage: ReadOnlyReaderMetadata['targetVerificationStage'];
-  remoteRuntimePreflightStatus: 'NOT_EXECUTED_IN_G3A_LOCAL_ONLY';
+  remoteRuntimePreflightStatus: 'NOT_EXECUTED_IN_G3A_LOCAL_ONLY' | 'REMOTE_PREFLIGHT_VERIFIED_OPERATIONAL';
   readOnlyVerified: true;
   privacyPolicy: PrivacyAndPseudonymizationPolicy;
   executionMetrics: CollectionExecutionMetrics;
@@ -2317,7 +2374,10 @@ export function buildSecurityRulesImpactReport(params: {
     projectId: params.readerMetadata.projectId,
     databaseId: params.readerMetadata.databaseId,
     targetVerificationStage: params.readerMetadata.targetVerificationStage,
-    remoteRuntimePreflightStatus: 'NOT_EXECUTED_IN_G3A_LOCAL_ONLY',
+    remoteRuntimePreflightStatus:
+      params.readerMetadata.readerType === 'remote_operational'
+        ? 'REMOTE_PREFLIGHT_VERIFIED_OPERATIONAL'
+        : 'NOT_EXECUTED_IN_G3A_LOCAL_ONLY',
     readOnlyVerified: true,
     privacyPolicy: {
       pseudonymizationAlgorithm: 'HMAC-SHA256',
