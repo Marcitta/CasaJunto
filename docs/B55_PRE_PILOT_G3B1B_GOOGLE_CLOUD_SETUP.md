@@ -24,9 +24,18 @@
 - **Recursos alvo canônicos:**
   - Project ID: `trusty-coder-386311`
   - Firestore Named Database ID: `ai-studio-casajunto-a7d5bf10-b348-4406-bdbf-36200cb3f48c` (nunca `(default)`).
-- **Finalidade:** confirmar projeto correto, ausência de emuladores no shell de administração e permissões do operador responsável pelo setup.
-- **Resultado esperado:** confirmação de `project = trusty-coder-386311` e existência da named database canônica em `us-central1`/região configurada.
-- **Evidência a coletar:** print ou saída JSON com Project ID, Project Number e listagem do banco nomeado canônico (sem leitura de coleções/documentos).
+- **Itens obrigatoriamente PENDENTES de verificação real no G3-B.1B (NÃO assumir previamente):**
+  - **Região (`locationId`) real** do projeto e da named database (ex.: `us-central1`, `nam5`, `southamerica-east1`).
+  - **Firestore Edition (`Standard` vs. `Enterprise`)** do banco `ai-studio-casajunto-a7d5bf10-b348-4406-bdbf-36200cb3f48c` (`databaseEdition` retornado por `describe`). O modelo de cobrança difere entre edições (Standard cobra por leitura de documento; Enterprise cobra por *Read Units* de 4 KiB).
+  - **Elegibilidade real de Free Tier no Billing:** conforme documentação oficial de preços do Firestore, o Google Cloud concede **apenas UM banco de dados elegível ao Free Tier por projeto** (aplicado ao banco `(default)`/primeiro banco elegível Standard; bancos nomeados adicionais ou bancos Enterprise **não possuem cota gratuita**). Portanto, **assumir que o banco nomeado `ai-studio-casajunto-a7d5bf10-b348-4406-bdbf-36200cb3f48c` NÃO é elegível ao Free Tier** e gera faturamento pay-as-you-go desde a primeira leitura, até confirmação explícita em Billing no G3-B.1B.
+- **Estimativa de Custo Oficial GCP (Pré-auditoria conservadora com `maxDocuments = 5000`, `maxQueries = 250`):**
+  - **Firestore Standard Edition (referência):** leitura de documentos cobra por documento lido (a partir de ~US$ 0,03 a US$ 0,06 por 100.000 leituras conforme região; consulta sem resultados cobra no mínimo 1 leitura de documento). Uma auditoria limitada a 5.000 documentos custaria frações de centavo, sujeitas à confirmação da região.
+  - **Firestore Enterprise Edition (referência):** cobrança por *Read Units* (1 *Read Unit* por até 4 KiB lidos; mínimo de 1 *Read Unit* por consulta).
+  - **Cloud Storage (Bucket CAS):** classe *Standard* (~US$ 0,020/GB-mês em região única como `us-central1`, mais operações **Classe A** a ~**US$ 0,005 por 1.000 operações** para `objects.insert` / listagens no Console/CLI, podendo variar em multi/dual-region). Um marcador JSON de ~1 KB por execução gera custo baixíssimo, porém **não zero** devido às operações Classe A, listagens administrativas e retenção ativa durante o período configurado.
+  - **Secret Manager:** versões ativas (~US$ 0,06/versão ativa/mês após eventual cota gratuita do projeto) + acessos (~US$ 0,03 / 10.000 acessos).
+- **Finalidade:** confirmar projeto correto, região real, edition real, situação de billing, ausência de emuladores no shell de administração e permissões do operador responsável pelo setup.
+- **Resultado esperado:** confirmação de `project = trusty-coder-386311`, `locationId` real, `databaseEdition` real e existência da named database canônica.
+- **Evidência a coletar:** print ou saída JSON de `gcloud firestore databases describe` com Project ID, Project Number, `locationId` e edição do banco nomeado canônico (sem leitura de coleções/documentos).
 
 ```bash
 # NÃO EXECUTAR NO G3-B.1A — AGUARDAR AUTORIZAÇÃO DO G3-B.1B.
@@ -116,11 +125,13 @@ gcloud iam service-accounts create casajunto-g3b-cas-controller \
 
 - **Caminho no Cloud Console:** `IAM & Admin -> Roles -> + CREATE ROLE` e `IAM & Admin -> IAM -> + GRANT ACCESS`.
 - **Base validada na documentação oficial GCP vs. Pendente no G3-B.1B:**
-  - *Validado na doc oficial:* permissões do modo Datastore/Firestore usadas por leitura de entidades são `datastore.entities.get`, `datastore.entities.list` e `datastore.databases.get`. O papel pré-definido `roles/datastore.viewer` também inclui permissões adicionais de índices/namespaces/estatísticas e `datastore.databases.getMetadata`.
-  - *Recomendação mais restritiva:* criar custom role dedicada `projects/trusty-coder-386311/roles/casajuntoReadOnlyAuditMin` contendo inicialmente **apenas** `datastore.entities.get`, `datastore.entities.list` e `datastore.databases.get`. Caso durante a verificação do G3-B.1B o cliente oficial Admin SDK/REST exija `datastore.databases.getMetadata`, avaliar formalmente e documentar antes de incluir na allowlist.
-- **IAM Condition obrigatória:** restringir o binding exclusivamente ao banco nomeado canônico (nunca `(default)`):
-  `resource.name.startsWith("projects/trusty-coder-386311/databases/ai-studio-casajunto-a7d5bf10-b348-4406-bdbf-36200cb3f48c") || resource.name == "projects/trusty-coder-386311/databases/ai-studio-casajunto-a7d5bf10-b348-4406-bdbf-36200cb3f48c"` *(validar sintaxe exata aceita pelo CEL do Firestore IAM no G3-B.1B real via Policy Troubleshooter)*.
-- **Evidência a coletar:** definição YAML/JSON da custom role (`gcloud iam roles describe`) e captura da IAM Condition aplicada no binding.
+  - *Validado na doc oficial:* permissões mínimas efetivamente necessárias para leitura paginada de documentos e inspeção básica do banco são **`datastore.entities.get`**, **`datastore.entities.list`** e **`datastore.databases.get`**. O papel pré-definido `roles/datastore.viewer` também inclui permissões adicionais (índices, namespaces, estatísticas e `datastore.databases.getMetadata`) que não são concedidas por padrão nesta recomendação mínima.
+  - *Recomendação mais restritiva:* criar custom role dedicada `projects/trusty-coder-386311/roles/casajuntoReadOnlyAuditMin` contendo **apenas** `datastore.entities.get`, `datastore.entities.list` e `datastore.databases.get`. Caso o teste empírico do G3-B.1B com cliente oficial comprove necessidade estrita de `datastore.databases.getMetadata`, avaliar formalmente e atualizar a allowlist antes do G3-B.2.
+- **IAM Condition obrigatória (correspondência exata, PROIBIDO usar `startsWith`):** conforme documentação oficial de IAM Conditions do Firestore, especificar `resource.service`, `resource.type` e igualdade estrita `==` em `resource.name` (sem prefixo `startsWith`, evitando correspondência ambígua com outros bancos):
+  ```cel
+  resource.service == "firestore.googleapis.com" && resource.type == "firestore.googleapis.com/Database" && resource.name == "projects/trusty-coder-386311/databases/ai-studio-casajunto-a7d5bf10-b348-4406-bdbf-36200cb3f48c"
+  ```
+- **Evidência a coletar:** definição YAML/JSON da custom role (`gcloud iam roles describe`) e captura da IAM Condition aplicada no binding + confirmação via Policy Troubleshooter.
 
 ```bash
 # NÃO EXECUTAR NO G3-B.1A — AGUARDAR AUTORIZAÇÃO DO G3-B.1B.
@@ -135,7 +146,7 @@ gcloud iam roles create casajuntoReadOnlyAuditMin \
 gcloud projects add-iam-policy-binding trusty-coder-386311 \
   --member="serviceAccount:casajunto-ro-auditor@trusty-coder-386311.iam.gserviceaccount.com" \
   --role="projects/trusty-coder-386311/roles/casajuntoReadOnlyAuditMin" \
-  --condition='expression=resource.name.startsWith("projects/trusty-coder-386311/databases/ai-studio-casajunto-a7d5bf10-b348-4406-bdbf-36200cb3f48c"),title=casajunto-canonical-db-only,description=Restringe auditoria exclusivamente ao banco nomeado canonico'
+  --condition='expression=resource.service == "firestore.googleapis.com" && resource.type == "firestore.googleapis.com/Database" && resource.name == "projects/trusty-coder-386311/databases/ai-studio-casajunto-a7d5bf10-b348-4406-bdbf-36200cb3f48c",title=casajunto-canonical-db-only,description=Restringe auditoria exclusivamente ao banco nomeado canonico sem prefixo ambiguo'
 ```
 
 ---
@@ -143,13 +154,14 @@ gcloud projects add-iam-policy-binding trusty-coder-386311 \
 ## 7. Criação do Bucket Dedicado no Cloud Storage para o Store CAS (`ifGenerationMatch=0`)
 
 - **Caminho no Cloud Console:** `Cloud Storage -> Buckets -> + CREATE`.
-- **Nome proposto:** `casajunto-g3b-cas-control-trusty-coder-386311` (único globalmente no GCP; localização `us-central1`, classe `Standard`).
+- **Nome proposto:** `casajunto-g3b-cas-control-trusty-coder-386311` (único globalmente no GCP; localização de referência `us-central1` — **confirmar e alinhar com a região real observada na Seção 2 durante o G3-B.1B**, classe `STANDARD`).
 - **Finalidade:** armazenar exclusivamente os objetos marcadores `exec_<executionId>.json` gravados via `ifGenerationMatch=0` pela SA de controle CAS.
-- **Resultado esperado:** bucket criado em `us-central1`, criptografado em repouso por padrão Google-managed (ou CMEK caso política exigir).
-- **Evidência a coletar:** saída de `gcloud storage buckets describe gs://casajunto-g3b-cas-control-trusty-coder-386311`.
+- **Resultado esperado:** bucket criado em região única confirmada, classe Standard (~US$ 0,020/GB-mês + ~US$ 0,005/1.000 operações Classe A), criptografado em repouso por padrão Google-managed (ou CMEK caso política exigir).
+- **Evidência a coletar:** saída JSON completa de `gcloud storage buckets describe gs://casajunto-g3b-cas-control-trusty-coder-386311 --format=json` para verificação operacional objetiva (nunca confiar em configuração autodeclarada).
 
 ```bash
 # NÃO EXECUTAR NO G3-B.1A — AGUARDAR AUTORIZAÇÃO DO G3-B.1B.
+# Substituir --location pela região verificada na Seção 2 caso distinta de us-central1:
 gcloud storage buckets create gs://casajunto-g3b-cas-control-trusty-coder-386311 \
   --project=trusty-coder-386311 \
   --location=us-central1 \
@@ -166,9 +178,9 @@ gcloud storage buckets create gs://casajunto-g3b-cas-control-trusty-coder-386311
 - **Configuração obrigatória:**
   - `Uniform bucket-level access`: **Enabled**
   - `Public access prevention`: **Enforced**
-  - `Retention policy`: **>= 7200 segundos** (janela máxima de 2h do contrato; no GCS recomenda-se **86400s / 1 dia** ou **2592000s / 30 dias** para preservar histórico de auditoria anti-replay sem risco de remoção prematura). *Nota:* manter **unlocked** durante o smoke test inicial do G3-B.1B e avaliar lock formal apenas após confirmação de nome/política, pois retention lock no GCS é irreversível!
-- **Finalidade:** impedir ACLs ad-hoc, exposição pública ou apagamento de objetos CAS antes do término da validade dos contratos.
-- **Evidência a coletar:** metadados JSON do bucket comprovando `iamConfiguration.uniformBucketLevelAccess.enabled = true`, `iamConfiguration.publicAccessPrevention = "enforced"` e `retentionPolicy.retentionPeriod >= 7200`.
+  - `Retention policy`: **deve cobrir integralmente toda a janela de validade da autorização** (`retentionPolicySeconds >= maxContractWindowSeconds`, mínimo estrito **`>= 7200` segundos** / 2h; recomendado **`86400s` / 1 dia** para impedir remoção antes da expiração do contrato + margem de auditoria, mantendo armazenamento faturável enquanto retido). *Nota:* manter **unlocked** durante o smoke test inicial do G3-B.1B e avaliar lock formal apenas após validação empírica de nome/política, pois retention lock no GCS é irreversível!
+- **Verificação operacional obrigatória (Bloco B):** no pipeline operacional G3-B.1B/G3-B.2, a configuração de bucket (`UBLA`, `PAP`, `retentionPolicy`) e a identidade control-plane **não podem ser autodeclaradas** pelo executor — devem ser verificadas via saída oficial da API/CLI do Cloud Storage e IAM (`GCS_BUCKET_METADATA_AND_IAM_POLICY_INSPECTOR`).
+- **Evidência a coletar:** saída JSON de `gcloud storage buckets describe` comprovando `iamConfiguration.uniformBucketLevelAccess.enabled = true`, `iamConfiguration.publicAccessPrevention = "enforced"` e `retentionPolicy.retentionPeriod >= 7200` (ex.: `86400`).
 
 ```bash
 # NÃO EXECUTAR NO G3-B.1A — AGUARDAR AUTORIZAÇÃO DO G3-B.1B.
@@ -300,13 +312,13 @@ gcloud iam service-accounts keys list \
 
 ## 15. Checklist Obrigatório de Evidências a Coletar Antes de Autorizar o G3-B.2
 
-- [ ] Project ID confirmado `trusty-coder-386311` e banco `ai-studio-casajunto-a7d5bf10-b348-4406-bdbf-36200cb3f48c` verificado.
+- [ ] Project ID confirmado `trusty-coder-386311`, banco `ai-studio-casajunto-a7d5bf10-b348-4406-bdbf-36200cb3f48c` verificado com região (`locationId`) e edition (`Standard` vs. `Enterprise`) documentados e estimativa de custo revisada (assumindo named DB não elegível ao Free Tier único do projeto).
 - [ ] Todas as 8 APIs habilitadas e registradas.
-- [ ] SAs `casajunto-ro-auditor` e `casajunto-g3b-cas-controller` criadas, distintas e com **0 chaves JSON gerenciadas pelo usuário**.
-- [ ] Custom role `casajuntoReadOnlyAuditMin` inspecionada (`includedPermissions` apenas leitura) e IAM Condition aplicada ao banco canônico validada na prática.
+- [ ] SAs `casajunto-ro-auditor` e `casajunto-g3b-cas-controller` criadas, distintas do emissor e do inspetor IAM, e com **0 chaves JSON gerenciadas pelo usuário**.
+- [ ] Custom role `casajuntoReadOnlyAuditMin` inspecionada (`includedPermissions` apenas `datastore.entities.get`, `datastore.entities.list`, `datastore.databases.get`) e IAM Condition exata (`resource.service == "firestore.googleapis.com" && resource.type == "firestore.googleapis.com/Database" && resource.name == ...`) validada contra `(default)` e banco canônico.
 - [ ] `cloudasset analyze-iam-policy` + `policy-troubleshoot` + Deny policies comprovam ausência de escrita/admin e negação em `(default)`, sem resultados `UNKNOWN` ou `INCONCLUSIVE`.
-- [ ] Bucket CAS criado com UBLA = enabled, Public Access Prevention = enforced e Retention Policy >= 86400s.
-- [ ] Somente `casajunto-g3b-cas-controller` possui `roles/storage.objectCreator` no bucket CAS; `casajunto-ro-auditor` recebe `403` comprovado.
+- [ ] Bucket CAS verificado operacionalmente (API/CLI, nunca autodeclarado) com UBLA = enabled, Public Access Prevention = enforced e Retention Policy >= 86400s cobrindo toda a janela do contrato.
+- [ ] Somente `casajunto-g3b-cas-controller` possui `roles/storage.objectCreator` no bucket CAS (autenticidade confirmada); `casajunto-ro-auditor` recebe `403` comprovado.
 - [ ] Smoke test CAS real aprovado (`200` no primeiro uso, `412` no replay, `DELETE` bloqueado, `403` para auditora).
 - [ ] Segredo HMAC criado no Secret Manager e par ED25519 do emissor preparado fora da execução.
 

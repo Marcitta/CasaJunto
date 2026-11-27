@@ -259,8 +259,16 @@ export type AuditAbortReason =
   | 'MAX_QUERIES_REACHED'
   | 'MAX_ATTEMPTS_REACHED'
   | 'MAX_DURATION_EXCEEDED'
+  | 'AUTH_WINDOW_EXPIRED'
   | 'PAGE_TIMEOUT'
   | 'READ_ERROR';
+
+export interface CollectPaginatedDatasetOptions {
+  /** Prazo absoluto (epoch ms) de validade da autorização/evidência IAM; nenhuma nova query/retry pode iniciar após esse limite. */
+  readonly authDeadlineMs?: number;
+  /** Relógio injetável para testes locais de expiração; fluxo operacional sempre usa Date.now. */
+  readonly getClockNowMs?: () => number;
+}
 
 export interface CollectionExecutionMetrics {
   readonly collectionStartedAt: string;
@@ -595,8 +603,8 @@ class PageTimeoutError extends Error {
 }
 
 class MaxQuotaAbortError extends Error {
-  public readonly reason: 'MAX_QUERIES_REACHED' | 'MAX_ATTEMPTS_REACHED';
-  constructor(reason: 'MAX_QUERIES_REACHED' | 'MAX_ATTEMPTS_REACHED', message: string) {
+  public readonly reason: 'MAX_QUERIES_REACHED' | 'MAX_ATTEMPTS_REACHED' | 'AUTH_WINDOW_EXPIRED';
+  constructor(reason: 'MAX_QUERIES_REACHED' | 'MAX_ATTEMPTS_REACHED' | 'AUTH_WINDOW_EXPIRED', message: string) {
     super(message);
     this.name = 'MaxQuotaAbortError';
     this.reason = reason;
@@ -752,13 +760,16 @@ function verifyFirestoreInstanceMatchesLocalEmulator(params: {
 
 export async function collectPaginatedDataset(
   reader: ReadOnlyAuditDataReader,
-  rawLimits?: AuditExecutionLimits
+  rawLimits?: AuditExecutionLimits,
+  options?: CollectPaginatedDatasetOptions
 ): Promise<{
   dataset: SyntheticAuditDataset;
   metrics: CollectionExecutionMetrics;
 }> {
   const limits = resolveAuditExecutionLimits(rawLimits);
-  const startedMs = Date.now();
+  const nowFn = options?.getClockNowMs ?? (() => Date.now());
+  const startedMs = nowFn();
+  const authDeadlineMs = options?.authDeadlineMs;
   const collectionStartedAt = new Date(startedMs).toISOString();
 
   let pagesRead = 0;
@@ -795,12 +806,26 @@ export async function collectPaginatedDataset(
     notifySlotWaiters();
   }
 
+  function isAuthWindowExpired(currentNowMs = nowFn()): boolean {
+    return authDeadlineMs !== undefined && currentNowMs >= authDeadlineMs;
+  }
+
   function remainingBudgetMs(): number {
-    return limits.maxDurationMs - (Date.now() - startedMs);
+    const currentNowMs = nowFn();
+    const durationRem = limits.maxDurationMs - (currentNowMs - startedMs);
+    if (authDeadlineMs === undefined) {
+      return durationRem;
+    }
+    return Math.min(durationRem, authDeadlineMs - currentNowMs);
   }
 
   function checkDuration(): boolean {
-    if (remainingBudgetMs() <= 0) {
+    const currentNowMs = nowFn();
+    if (isAuthWindowExpired(currentNowMs)) {
+      markAbort('AUTH_WINDOW_EXPIRED');
+      return false;
+    }
+    if (limits.maxDurationMs - (currentNowMs - startedMs) <= 0) {
       markAbort('MAX_DURATION_EXCEEDED');
       return false;
     }
@@ -871,6 +896,12 @@ export async function collectPaginatedDataset(
     fn: (timeoutMs: number) => Promise<T>,
     onTimeoutAbandon?: () => void
   ): Promise<T> {
+    if (isAuthWindowExpired()) {
+      throw new MaxQuotaAbortError(
+        'AUTH_WINDOW_EXPIRED',
+        'Janela de autorização expirada antes da emissão de nova consulta.'
+      );
+    }
     if (queriesExecuted >= limits.maxQueries) {
       throw new MaxQuotaAbortError('MAX_QUERIES_REACHED', `Limite maxQueries (${limits.maxQueries}) atingido.`);
     }
@@ -878,6 +909,12 @@ export async function collectPaginatedDataset(
 
     let attempt = 0;
     while (true) {
+      if (isAuthWindowExpired()) {
+        throw new MaxQuotaAbortError(
+          'AUTH_WINDOW_EXPIRED',
+          'Janela de autorização expirada: nenhuma nova tentativa ou retry permitido.'
+        );
+      }
       if (finalized || isPartialReport) {
         throw new PageTimeoutError('ABORTED_BEFORE_ATTEMPT');
       }
@@ -888,6 +925,12 @@ export async function collectPaginatedDataset(
 
       const rem = remainingBudgetMs();
       if (rem <= 0) {
+        if (isAuthWindowExpired()) {
+          throw new MaxQuotaAbortError(
+            'AUTH_WINDOW_EXPIRED',
+            'Janela de autorização expirada durante coleta.'
+          );
+        }
         timedOutPendingQueriesCount++;
         onTimeoutAbandon?.();
         throw new PageTimeoutError('MAX_DURATION_EXCEEDED');
@@ -920,6 +963,12 @@ export async function collectPaginatedDataset(
             timedOutPendingQueriesCount++;
           }
           onTimeoutAbandon?.();
+        }
+        if (isAuthWindowExpired()) {
+          throw new MaxQuotaAbortError(
+            'AUTH_WINDOW_EXPIRED',
+            'Janela de autorização expirada: retry bloqueado.'
+          );
         }
         if (finalized || isPartialReport || attempt >= limits.maxRetries) {
           throw err;
@@ -1165,7 +1214,7 @@ export async function collectPaginatedDataset(
     notifySlotWaiters();
   }
 
-  const finishedMs = Date.now();
+  const finishedMs = nowFn();
   const totalEstimatedBillableReads =
     estimatedBillableReads + retriesExecuted + timedOutPendingQueriesCount;
 
@@ -1488,7 +1537,7 @@ export async function validateRemoteAuthorizationContract(params: {
   if (c.purpose !== EXPECTED_REMOTE_AUDIT_PURPOSE) {
     throw new RemoteExecutionNotAuthorizedError(
       'PURPOSE_MISMATCH',
-      `Finalidade do contrato não autorizada: "${c.purpose}".`
+      'Finalidade do contrato não autorizada.'
     );
   }
 
@@ -1505,7 +1554,7 @@ export async function validateRemoteAuthorizationContract(params: {
     ) {
       throw new RemoteExecutionNotAuthorizedError(
         'SCOPE_MISMATCH',
-        `Escopo de coleção fora da política mínima read-only: "${String(scopeItem)}".`
+        'Escopo de coleção fora da política mínima read-only.'
       );
     }
   }
@@ -1596,7 +1645,7 @@ export async function validateAndConsumeSingleUseAuthorization(params: {
   if (!reservation.reserved) {
     throw new RemoteExecutionNotAuthorizedError(
       'REPLAY_EXECUTION_ID',
-      `executionId "${params.contract.executionId}" já consumido anteriormente (proteção persistente contra replay).`
+      'executionId já consumido anteriormente (proteção persistente contra replay).'
     );
   }
 }

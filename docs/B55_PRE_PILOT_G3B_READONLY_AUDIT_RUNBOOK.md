@@ -8,22 +8,25 @@
 
 ---
 
-## 1. Visão de Gates: G3-B.1A -> G3-B.1B -> G3-B.2
+## 1. Visão de Gates: G3-B.1A / G3-B.1A-HF1 -> G3-B.1B -> G3-B.2
 
-1. **G3-B.1A (Atual — Local):** Implementação do `CloudStorageSingleUseExecutionStore` (`ifGenerationMatch=0`), `ArtifactProvenanceVerifier`, `validateOperationalIamPreflight`, `RemoteFirestoreReadOnlyAuditReader`, `OperationalRemoteAuditOrchestrator` (16 etapas), ADR em `/docs/ADR_G3B_SINGLE_USE_AUTHORIZATION_STORE.md` e guia `/docs/B55_PRE_PILOT_G3B1B_GOOGLE_CLOUD_SETUP.md`.
-2. **G3-B.1B (Próximo Gate — Somente Infraestrutura):** Provisionamento manual no Google Cloud (`casajunto-ro-auditor`, `casajunto-g3b-cas-controller`, bucket CAS, UBLA/PAP/Retention Policy, custom role + IAM Condition, checagens combinadas Cloud Asset + Policy Troubleshooter + smoke test CAS sintético). **Zero leitura no Firestore real.**
+1. **G3-B.1A / G3-B.1A-HF1 (Atual — Local):** Implementação e hardening final de `CloudStorageSingleUseExecutionStore` (`ifGenerationMatch=0` vinculado à política confiável), `verifyOperationalCasInfrastructure`, `verifyOperationalCodeProvenance`, `validateOperationalIamPreflight`, `revalidateTemporalStateBeforeRead` (com relógio autoritativo), `RemoteFirestoreReadOnlyAuditReader` (com sanitização de erros), ADR em `/docs/ADR_G3B_SINGLE_USE_AUTHORIZATION_STORE.md` e guia `/docs/B55_PRE_PILOT_G3B1B_GOOGLE_CLOUD_SETUP.md`. Harness de testes locais isolado exclusivamente em `functions/src/tests/operationalAuditLocalHarnessG3B1A.ts` (excluído do build `functions/lib/`).
+2. **G3-B.1B (Próximo Gate — Somente Infraestrutura):** Provisionamento manual no Google Cloud (`casajunto-ro-auditor`, `casajunto-g3b-cas-controller`, bucket CAS, UBLA/PAP/Retention Policy, custom role + IAM Condition exata sem `startsWith`, verificação real da região e Edition `Standard` vs. `Enterprise`, confirmação de billing/Free Tier, checagens combinadas Cloud Asset + Policy Troubleshooter + smoke test CAS sintético). **Zero leitura no Firestore real.**
 3. **G3-B.2 (Gate Futuro — Execução Única Read-Only):** Leitura paginada estritamente READ-ONLY no banco canônico com contrato ED25519 single-use e emissão de relatório pseudonimizado.
 
 ---
 
-## 2. Alvo Canônico, Escopo Mínimo e Famílias Protegidas
+## 2. Alvo Canônico, Escopo Mínimo, Billing e Famílias Protegidas
 
 | Parâmetro | Valor Canônico Obrigatório | Observação |
 | --- | --- | --- |
 | Repositório | `Marcitta/CasaJunto` (`main`) | Exige commit SHA completo (40/64 hex) + digest SHA-256 do artefato + working tree limpo (nunca confundir hash de arquivo isolado com commit SHA!) |
 | Firebase Project ID | `trusty-coder-386311` | Qualquer divergência aborta |
 | Firestore Database ID | `ai-studio-casajunto-a7d5bf10-b348-4406-bdbf-36200cb3f48c` | `(default)` e `default` são terminantemente proibidos |
+| Região e Edition Firestore | **Pendente de verificação real no G3-B.1B** | Confirmar `locationId` e `Standard` vs. `Enterprise` via `gcloud firestore databases describe` |
+| Elegibilidade ao Free Tier | **Assumir NÃO elegível** (custo pay-as-you-go desde a 1ª leitura) | Doc oficial GCP concede Free Tier para **apenas 1 banco por projeto**; named DB adicional ou Enterprise não possui cota gratuita |
 
+- **Custos estimados (doc oficial GCP):** Firestore Standard cobra por leitura de documento (~US$ 0,03–0,06 / 100k leituras conforme região; mínimo 1 read em query vazia); Enterprise cobra por *Read Units* (4 KiB). Bucket GCS CAS cobra armazenamento *Standard* + operações **Classe A** (~US$ 0,005 / 1.000 ops em região única) + retenção ativa; Secret Manager cobra por versão ativa/acessos após eventual cota gratuita.
 - **Coleções e projeção mínima permitidas:** `familyMemberships`, `families`, `families/*/members` (somente campos estruturais e de vínculo; zero PII como `name`, `email`, `phone`, `fcmToken`).
 - **Famílias protegidas (proibida qualquer alteração ou leitura no G3-B.1A / G3-B.1B):** Rua Juriti (`fam-mtm1580s` / `fam-juriti-prod`), `fam-test-b55-multiroom`, `fam-pilot-alpha`.
 
@@ -40,25 +43,27 @@
 
 ---
 
-## 4. Store Persistente Externo Anti-Replay (CAS GCS `ifGenerationMatch=0`)
+## 4. Store Persistente Externo Anti-Replay (CAS GCS `ifGenerationMatch=0`) e Binding Confiável
 
 Conforme justificado em `/docs/ADR_G3B_SINGLE_USE_AUTHORIZATION_STORE.md`:
-- O fluxo operacional aceita **exclusivamente** `storeKind === 'EXTERNAL_PERSISTENT_CAS_STORE'` com `persistenceVerified === true`.
-- `LOCAL_TEST_PERSISTENT_MOCK_STORE`, `EPHEMERAL_IN_MEMORY_ONLY`, stores ausentes ou flags autodeclaradas pelo executor são **rejeitados automaticamente** (`REPLAY_STORE_REQUIRED`).
-- **Bucket dedicado:** configurado com **Uniform Bucket-Level Access**, **Public Access Prevention (`enforced`)** e **Retention Policy >= 7200s**.
+- O fluxo operacional aceita **exclusivamente** instância autêntica `CloudStorageSingleUseExecutionStore` (`storeKind === 'EXTERNAL_PERSISTENT_CAS_STORE'`, `persistenceVerified === true`) vinculada estritamente na política confiável a `expectedCasBucketName`, `projectId`, `databaseId`, `controlPlaneIdentity`, `expectedAdminIdentity` e evidência verificada de infraestrutura (`GCS_BUCKET_METADATA_AND_IAM_POLICY_INSPECTOR`).
+- `LOCAL_TEST_PERSISTENT_MOCK_STORE`, `EPHEMERAL_IN_MEMORY_ONLY`, objetos falsos autodeclarando `storeKind`/`persistenceVerified`, configuração de UBLA/PAP/retenção autodeclarada ou buckets divergentes são **rejeitados automaticamente** (`REPLAY_STORE_REQUIRED` / `CAS_BUCKET_MISMATCH`).
+- **Bucket dedicado:** verificado operacionalmente quanto a **Uniform Bucket-Level Access**, **Public Access Prevention (`enforced`)**, **Retention Policy cobrindo toda a janela da autorização (`>= 7200s`, recomendado `86400s`)**, permissão exclusiva `roles/storage.objectCreator` para `casajunto-g3b-cas-controller` e bloqueio total para `casajunto-ro-auditor`.
 - **Chave determinística:** `g3b-single-use-authorizations/v1/proj_trusty-coder-386311/db_ai-studio-casajunto-a7d5bf10-b348-4406-bdbf-36200cb3f48c/exec_<executionId>.json`.
-- **Fail-closed absoluto:** apenas HTTP `200` + `bucketName` + `objectName` + `generation` numérico libera a leitura; HTTP `412` -> `REPLAY_EXECUTION_ID`; timeout, resposta perdida, `401`/`403` ou erro de rede -> `CAS_RESERVATION_AMBIGUOUS_OR_UNAVAILABLE` **sem retry automático**.
+- **Fail-closed absoluto:** apenas HTTP `200` + `bucketName` + `objectName` + `controlPlaneIdentity` + `generation` numérico libera o avanço; HTTP `412` -> `REPLAY_EXECUTION_ID`; timeout, resposta perdida, `401`/`403` ou erro de rede -> `CAS_RESERVATION_AMBIGUOUS_OR_UNAVAILABLE` **sem retry automático**.
 
 ---
 
-## 5. Controles Obrigatórios Antes de Qualquer Leitura (Etapas 1–11 do Pipeline)
+## 5. Controles Obrigatórios Antes de Qualquer Leitura (Etapas 1–11) e Revalidação Temporal
 
-1. **Bloqueio de Gate:** `REMOTE_EXECUTION_ENABLED === false || G3B_OPERATIONAL_REMOTE_GATE_ENABLED === false` aborta imediatamente na 1ª linha.
+1. **Bloqueio de Gate:** `REMOTE_EXECUTION_ENABLED === false || G3B_OPERATIONAL_REMOTE_GATE_ENABLED === false` aborta imediatamente na 1ª linha; detecção estrutural rejeita SDK/credencial/URL reais antes de chamar verificadores, preflight ou CAS.
 2. **Rejeição de Bypass / Emulador:** flags simples (`allowRemoteReadOnly`, `ticket`), env vars isoladas (`ALLOW_REMOTE_READONLY`, `G3B_ALLOW_REMOTE`) e `FIRESTORE_EMULATOR_HOST` abortam antes de prosseguir.
 3. **Separação e Validade do Contrato:** assinatura **ED25519** validada exclusivamente contra chave pública externamente configurada na política confiável por emissor (nunca chave enviada pelo executor).
 4. **Commit SHA & Proveniência (Bloco B.1):** `expectedCodeVersion` obrigatório (SHA completo de 40/64 hex; rejeita hashes de arquivo isolado e working tree suja) + digest SHA-256 do artefato validado contra manifesto externo.
-5. **Preflight IAM Combinado Obrigatório (Bloco B.2 & F):** impossível omitir; exige `hasUnknownOrInconclusivePermissions === false`, `testIamPermissionsUsedAsSoleProof === false`, Cloud Asset + Policy Troubleshooter + Deny + herança Org/Pasta + custom roles expandidas + condição IAM no banco canônico (`SCOPED_TO_CANONICAL_DATABASE`).
-6. **Consumo Single-Use CAS GCS (`ifGenerationMatch=0`)** concluído antes da barreira pré-leitura (`STEP_11_PRE_READ_BARRIER_PASSED`).
+5. **Preflight IAM Combinado Obrigatório (Bloco B.2 & F):** exige `hasUnknownOrInconclusivePermissions === false`, `testIamPermissionsUsedAsSoleProof === false`, Cloud Asset + Policy Troubleshooter + Deny + herança Org/Pasta + custom roles expandidas + IAM Condition exata sem `startsWith` (`resource.service == "firestore.googleapis.com" && resource.type == "firestore.googleapis.com/Database" && resource.name == ...`).
+6. **Consumo Single-Use CAS GCS (`ifGenerationMatch=0`) + Verificação Operacional do Bucket/Control-Plane** concluídos antes da barreira pré-leitura.
+7. **Revalidação Temporal Pós-CAS com Relógio Confiável (`revalidateTemporalStateBeforeRead`):** executada após consumo CAS e imediatamente antes da 1ª leitura de negócio, revalidando expiração do contrato (`expiresAt`) e da evidência IAM (`validUntil`), limitando `maxDurationMs` à janela restante (`AUTH_WINDOW_EXPIRED` interrompe imediatamente sem novas queries nem retries; contrato consumido no CAS permanece invalidado contra reuso).
+8. **Sanitização Estrita de Erros e Logs (Bloco D):** mensagens de erro e relatórios nunca ecoam `familyId`, `userId`, `executionId`, emails, telefones, tokens, credenciais, documentos brutos ou mensagens brutas do SDK/transporte externo.
 
 ---
 

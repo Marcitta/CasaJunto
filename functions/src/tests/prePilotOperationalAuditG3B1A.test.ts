@@ -20,35 +20,36 @@ import {
   CANONICAL_PROJECT_ID,
   EXPECTED_REMOTE_AUDIT_PURPOSE,
   REMOTE_EXECUTION_ENABLED,
-  ReadOnlyPageResult,
   RemoteExecutionNotAuthorizedError,
-  SingleUseExecutionStore,
   collectPaginatedDataset
 } from '../services/membershipReadOnlyAuditArchitecture';
 import {
-  CloudStorageBucketSecurityConfig,
-  CloudStorageConditionalUploadRequest,
   CloudStorageConditionalUploadResponse,
-  CloudStorageConditionalUploadTransport,
   CloudStorageSingleUseExecutionStore,
   G3B_OPERATIONAL_REMOTE_GATE_ENABLED,
   G3B_RECOMMENDED_INITIAL_LIMITS,
   G3B_REFERENCE_IDENTITIES,
-  OperationalIamPreflightChecker,
   OperationalRemoteAuditOrchestrator,
   OperationalRemoteAuthorizationContract,
   OperationalRuntimeIdentityEvidence,
   OperationalTrustedPolicy,
-  ReadOnlyRemoteFirestorePageTransport,
-  RemoteCollectionPageFetchParams,
   RemoteFirestoreReadOnlyAuditReader,
   RuntimeArtifactProvenance,
+  assertNoRealGcpDependenciesWhenGateDisabled,
   buildDeterministicCasObjectName,
   createOperationalEd25519Signature,
+  revalidateTemporalStateBeforeRead,
   validateAndConsumeOperationalCasStore,
   validateOperationalIamPreflight,
+  verifyOperationalCasInfrastructure,
   verifyOperationalCodeProvenance
 } from '../services/membershipRemoteAuditOperationalG3B';
+import {
+  InMemorySimulatedGcsConditionalTransport,
+  buildValidOperationalCasInfraEvidence,
+  createFakeReadOnlyTransport,
+  runOperationalPipelineLocalDryTestHarness
+} from './operationalAuditLocalHarnessG3B1A';
 
 const APPROVED_COMMIT_SHA = '4f3c2b1a9e8d7c6b5a4f3c2b1a9e8d7c6b5a4f3c';
 const APPROVED_ARTIFACT_SHA256 = 'a'.repeat(64);
@@ -61,6 +62,8 @@ function createTrustedPolicy(
   overrides: Partial<OperationalTrustedPolicy> = {}
 ): OperationalTrustedPolicy {
   return {
+    expectedProjectId: CANONICAL_PROJECT_ID,
+    expectedDatabaseId: CANONICAL_DATABASE_ID,
     trustedIssuerIdentities: [G3B_REFERENCE_IDENTITIES.issuerIdentity],
     trustedEd25519PublicKeysByIssuer: {
       [G3B_REFERENCE_IDENTITIES.issuerIdentity]: issuerKeyPair.publicKey
@@ -71,6 +74,7 @@ function createTrustedPolicy(
     approvedGitCommitSha: APPROVED_COMMIT_SHA,
     approvedArtifactSha256: APPROVED_ARTIFACT_SHA256,
     expectedCasBucketName: TEST_CAS_BUCKET,
+    minCasRetentionSeconds: 7200,
     requiredLimitsCeiling: G3B_RECOMMENDED_INITIAL_LIMITS,
     hmacPseudonymizationKey: TEST_HMAC_KEY,
     ...overrides
@@ -158,118 +162,7 @@ function buildValidOperationalIamEvidence(
   };
 }
 
-function buildValidBucketSecurity(
-  overrides: Partial<CloudStorageBucketSecurityConfig> = {}
-): CloudStorageBucketSecurityConfig {
-  return {
-    uniformBucketLevelAccess: true,
-    publicAccessPreventionEnforced: true,
-    retentionPolicySeconds: 86400,
-    ...overrides
-  };
-}
-
-class InMemorySimulatedGcsConditionalTransport implements CloudStorageConditionalUploadTransport {
-  public readonly objects: Record<string, { generation: string; bodyJson: string }> = Object.create(null);
-  private readonly inflightLocks: Record<string, boolean> = Object.create(null);
-  private nextGeneration = 1000;
-  public uploadCalls = 0;
-
-  public async uploadObjectConditionallyIfGenerationMatchZero(
-    req: CloudStorageConditionalUploadRequest
-  ): Promise<CloudStorageConditionalUploadResponse> {
-    this.uploadCalls++;
-    const fullKey = `${req.bucketName}/${req.objectName}`;
-    if (req.ifGenerationMatch !== 0) {
-      throw new Error('ifGenerationMatch precisa ser estritamente 0');
-    }
-    if (this.inflightLocks[fullKey] || this.objects[fullKey]) {
-      return {
-        outcome: 'PRECONDITION_FAILED',
-        httpStatus: 412,
-        bucketName: req.bucketName,
-        objectName: req.objectName
-      };
-    }
-    this.inflightLocks[fullKey] = true;
-    await new Promise(resolve => setTimeout(resolve, 5));
-    const gen = String(++this.nextGeneration);
-    this.objects[fullKey] = { generation: gen, bodyJson: req.bodyJson };
-    return {
-      outcome: 'CREATED',
-      httpStatus: 200,
-      bucketName: req.bucketName,
-      objectName: req.objectName,
-      generation: gen
-    };
-  }
-}
-
-function createFakeReadOnlyTransport(params?: {
-  onFetch?: (req: RemoteCollectionPageFetchParams) => void;
-}): ReadOnlyRemoteFirestorePageTransport {
-  const families = [
-    {
-      docId: 'fam-clean-01',
-      data: { id: 'fam-clean-01', ownerUserId: 'uid-admin-1', name: 'PII Família Secreta', secretNote: 'NAO_VAZAR' }
-    },
-    {
-      docId: 'fam-lockout-02',
-      data: { id: 'fam-lockout-02', ownerUserId: 'uid-pending-2', name: 'PII Lockout Casa', phone: '+55 11 99999-0000' }
-    }
-  ];
-  const memberships = [
-    {
-      docId: 'fam-clean-01_uid-admin-1',
-      data: { familyId: 'fam-clean-01', userId: 'uid-admin-1', memberId: 'm1', role: 'ADMIN', status: 'ACTIVE', email: 'pii@example.com' }
-    },
-    {
-      docId: 'fam-lockout-02_uid-pending-2',
-      data: { familyId: 'fam-lockout-02', userId: 'uid-pending-2', memberId: 'm2', role: 'ADMIN', status: 'PENDING', fcmToken: 'fcm-secret-99' }
-    }
-  ];
-  const membersByFam: Record<string, Array<{ docId: string; data: Record<string, unknown> }>> = {
-    'fam-clean-01': [{ docId: 'm1', data: { id: 'm1', userId: 'uid-admin-1', role: 'ADMIN', active: true, name: 'Maria PII' } }],
-    'fam-lockout-02': [{ docId: 'm2', data: { id: 'm2', userId: 'uid-pending-2', role: 'ADMIN', active: true, email: 'joao@pii.com' } }]
-  };
-
-  function sliceSorted(
-    list: Array<{ docId: string; data: Record<string, unknown> }>,
-    cursor: string | null,
-    limit: number
-  ): ReadOnlyPageResult<{ docId: string; data: Record<string, unknown> }> {
-    const startIdx = cursor ? list.findIndex(x => x.docId > cursor) : 0;
-    if (startIdx < 0) {
-      return { items: [], nextCursor: null, hasMore: false, estimatedBillableReads: 1 };
-    }
-    const items = list.slice(startIdx, startIdx + limit);
-    const hasMore = startIdx + items.length < list.length;
-    return {
-      items,
-      nextCursor: hasMore && items.length > 0 ? items[items.length - 1].docId : null,
-      hasMore,
-      estimatedBillableReads: Math.max(1, items.length)
-    };
-  }
-
-  return {
-    isLiveRemoteTransport: false,
-    async fetchCollectionPage(req) {
-      params?.onFetch?.(req);
-      if (req.collectionPath === 'families') {
-        return sliceSorted(families, req.startAfterCursor, req.limit);
-      }
-      if (req.collectionPath === 'familyMemberships') {
-        return sliceSorted(memberships, req.startAfterCursor, req.limit);
-      }
-      if (req.collectionPath.startsWith('families/') && req.collectionPath.endsWith('/members')) {
-        const famId = req.collectionPath.split('/')[1];
-        return sliceSorted(membersByFam[famId] || [], req.startAfterCursor, req.limit);
-      }
-      throw new Error(`Coleção inesperada fora do escopo: ${req.collectionPath}`);
-    }
-  };
-}
+// Transports locais isolados importados de ./operationalAuditLocalHarnessG3B1A
 
 async function expectNotAuthorized(
   fn: () => Promise<unknown> | unknown,
@@ -335,10 +228,16 @@ export async function runPrePilotOperationalAuditG3B1ATests(): Promise<{
               return buildValidOperationalIamEvidence(contract);
             }
           },
-          singleUseStore: {
-            async reserveSingleUseExecution() {
+          casInfraVerifier: {
+            async verifyCasBucketAndControlPlaneBinding() {
               spyCalls++;
-              return { reserved: true, storeKind: 'EXTERNAL_PERSISTENT_CAS_STORE', persistenceVerified: true };
+              return buildValidOperationalCasInfraEvidence(contract, policy);
+            }
+          },
+          casUploadTransport: {
+            async uploadObjectConditionallyIfGenerationMatchZero() {
+              spyCalls++;
+              return { outcome: 'TIMEOUT' };
             }
           },
           readOnlyTransport: createFakeReadOnlyTransport({
@@ -599,10 +498,12 @@ export async function runPrePilotOperationalAuditG3B1ATests(): Promise<{
 
   // G3B1A-09
   await record('G3B1A-09', '[MOCK][B.3] store CAS operacional rejeita LOCAL_TEST_PERSISTENT_MOCK_STORE, EPHEMERAL_IN_MEMORY_ONLY, ausente e bypass flag', async () => {
+    const policy = createTrustedPolicy();
     const contract = buildOperationalSignedContract();
+    const infra = buildValidOperationalCasInfraEvidence(contract, policy);
 
     await expectNotAuthorized(
-      () => validateAndConsumeOperationalCasStore({ contract, singleUseStore: null }),
+      () => validateAndConsumeOperationalCasStore({ contract, trustedPolicy: policy, casInfraEvidence: infra, singleUseStore: null }),
       'REPLAY_STORE_REQUIRED',
       'Store nulo'
     );
@@ -611,6 +512,8 @@ export async function runPrePilotOperationalAuditG3B1ATests(): Promise<{
       () =>
         validateAndConsumeOperationalCasStore({
           contract,
+          trustedPolicy: policy,
+          casInfraEvidence: infra,
           singleUseStore: {
             async reserveSingleUseExecution() {
               return { reserved: true, storeKind: 'LOCAL_TEST_PERSISTENT_MOCK_STORE', persistenceVerified: true };
@@ -625,6 +528,8 @@ export async function runPrePilotOperationalAuditG3B1ATests(): Promise<{
       () =>
         validateAndConsumeOperationalCasStore({
           contract,
+          trustedPolicy: policy,
+          casInfraEvidence: infra,
           singleUseStore: {
             async reserveSingleUseExecution() {
               return { reserved: true, storeKind: 'EPHEMERAL_IN_MEMORY_ONLY', persistenceVerified: false };
@@ -639,6 +544,8 @@ export async function runPrePilotOperationalAuditG3B1ATests(): Promise<{
       () =>
         validateAndConsumeOperationalCasStore({
           contract,
+          trustedPolicy: policy,
+          casInfraEvidence: infra,
           singleUseStore: {
             async reserveSingleUseExecution() {
               return { reserved: true, storeKind: 'EXTERNAL_PERSISTENT_CAS_STORE', persistenceVerified: true };
@@ -653,18 +560,26 @@ export async function runPrePilotOperationalAuditG3B1ATests(): Promise<{
 
   // G3B1A-10
   await record('G3B1A-10', '[MOCK][D] CloudStorageSingleUseExecutionStore envia ifGenerationMatch=0 e confirma HTTP 200', async () => {
+    const policy = createTrustedPolicy();
+    const contract = buildOperationalSignedContract();
+    const infra = buildValidOperationalCasInfraEvidence(contract, policy);
     const transport = new InMemorySimulatedGcsConditionalTransport();
     const store = new CloudStorageSingleUseExecutionStore({
       bucketName: TEST_CAS_BUCKET,
       expectedBucketName: TEST_CAS_BUCKET,
       projectId: CANONICAL_PROJECT_ID,
+      databaseId: CANONICAL_DATABASE_ID,
       controlPlaneIdentity: G3B_REFERENCE_IDENTITIES.controlPlaneCasIdentity,
       executorIdentity: G3B_REFERENCE_IDENTITIES.readOnlyAuditorIdentity,
-      bucketSecurityConfig: buildValidBucketSecurity(),
+      casInfraEvidence: infra,
       uploadTransport: transport
     });
-    const contract = buildOperationalSignedContract();
-    const res = await validateAndConsumeOperationalCasStore({ contract, singleUseStore: store });
+    const res = await validateAndConsumeOperationalCasStore({
+      contract,
+      trustedPolicy: policy,
+      casInfraEvidence: infra,
+      singleUseStore: store
+    });
     if (!res.reserved || res.storeKind !== 'EXTERNAL_PERSISTENT_CAS_STORE' || !res.persistenceVerified) {
       throw new Error('Reserva CAS GCS válida deveria retornar reserved=true e EXTERNAL_PERSISTENT_CAS_STORE');
     }
@@ -675,31 +590,46 @@ export async function runPrePilotOperationalAuditG3B1ATests(): Promise<{
 
   // G3B1A-11
   await record('G3B1A-11', '[MOCK][D] CloudStorageSingleUseExecutionStore mapeia HTTP 412 para REPLAY_EXECUTION_ID apos restart simulado', async () => {
+    const policy = createTrustedPolicy();
     const transport = new InMemorySimulatedGcsConditionalTransport();
     const contract = buildOperationalSignedContract();
+    const infra = buildValidOperationalCasInfraEvidence(contract, policy);
 
     const storeA = new CloudStorageSingleUseExecutionStore({
       bucketName: TEST_CAS_BUCKET,
       expectedBucketName: TEST_CAS_BUCKET,
       projectId: CANONICAL_PROJECT_ID,
+      databaseId: CANONICAL_DATABASE_ID,
       controlPlaneIdentity: G3B_REFERENCE_IDENTITIES.controlPlaneCasIdentity,
       executorIdentity: G3B_REFERENCE_IDENTITIES.readOnlyAuditorIdentity,
-      bucketSecurityConfig: buildValidBucketSecurity(),
+      casInfraEvidence: infra,
       uploadTransport: transport
     });
-    await validateAndConsumeOperationalCasStore({ contract, singleUseStore: storeA });
+    await validateAndConsumeOperationalCasStore({
+      contract,
+      trustedPolicy: policy,
+      casInfraEvidence: infra,
+      singleUseStore: storeA
+    });
 
     const storeAfterRestart = new CloudStorageSingleUseExecutionStore({
       bucketName: TEST_CAS_BUCKET,
       expectedBucketName: TEST_CAS_BUCKET,
       projectId: CANONICAL_PROJECT_ID,
+      databaseId: CANONICAL_DATABASE_ID,
       controlPlaneIdentity: G3B_REFERENCE_IDENTITIES.controlPlaneCasIdentity,
       executorIdentity: G3B_REFERENCE_IDENTITIES.readOnlyAuditorIdentity,
-      bucketSecurityConfig: buildValidBucketSecurity(),
+      casInfraEvidence: infra,
       uploadTransport: transport
     });
     await expectNotAuthorized(
-      () => validateAndConsumeOperationalCasStore({ contract, singleUseStore: storeAfterRestart }),
+      () =>
+        validateAndConsumeOperationalCasStore({
+          contract,
+          trustedPolicy: policy,
+          casInfraEvidence: infra,
+          singleUseStore: storeAfterRestart
+        }),
       'REPLAY_EXECUTION_ID',
       'Replay após restart'
     );
@@ -707,20 +637,30 @@ export async function runPrePilotOperationalAuditG3B1ATests(): Promise<{
 
   // G3B1A-12
   await record('G3B1A-12', '[MOCK][D] corrida concorrente no CAS GCS (1 vencedor HTTP 200, 4 concorrentes REPLAY_EXECUTION_ID)', async () => {
+    const policy = createTrustedPolicy();
     const transport = new InMemorySimulatedGcsConditionalTransport();
+    const contract = buildOperationalSignedContract({ executionId: `exec-race-${Date.now()}` });
+    const infra = buildValidOperationalCasInfraEvidence(contract, policy);
     const store = new CloudStorageSingleUseExecutionStore({
       bucketName: TEST_CAS_BUCKET,
       expectedBucketName: TEST_CAS_BUCKET,
       projectId: CANONICAL_PROJECT_ID,
+      databaseId: CANONICAL_DATABASE_ID,
       controlPlaneIdentity: G3B_REFERENCE_IDENTITIES.controlPlaneCasIdentity,
       executorIdentity: G3B_REFERENCE_IDENTITIES.readOnlyAuditorIdentity,
-      bucketSecurityConfig: buildValidBucketSecurity(),
+      casInfraEvidence: infra,
       uploadTransport: transport
     });
-    const contract = buildOperationalSignedContract({ executionId: `exec-race-${Date.now()}` });
 
     const settled = await Promise.allSettled(
-      Array.from({ length: 5 }, () => validateAndConsumeOperationalCasStore({ contract, singleUseStore: store }))
+      Array.from({ length: 5 }, () =>
+        validateAndConsumeOperationalCasStore({
+          contract,
+          trustedPolicy: policy,
+          casInfraEvidence: infra,
+          singleUseStore: store
+        })
+      )
     );
     const okCount = settled.filter(r => r.status === 'fulfilled').length;
     const replayCount = settled.filter(
@@ -737,15 +677,19 @@ export async function runPrePilotOperationalAuditG3B1ATests(): Promise<{
 
   // G3B1A-13
   await record('G3B1A-13', '[MOCK][D] timeout e resposta perdida/ambigua no CAS falham fechados com 0 retry automatico', async () => {
+    const policy = createTrustedPolicy();
     for (const outcome of ['TIMEOUT', 'AMBIGUOUS_LOST_RESPONSE'] as const) {
       let calls = 0;
+      const contract = buildOperationalSignedContract();
+      const infra = buildValidOperationalCasInfraEvidence(contract, policy);
       const store = new CloudStorageSingleUseExecutionStore({
         bucketName: TEST_CAS_BUCKET,
         expectedBucketName: TEST_CAS_BUCKET,
         projectId: CANONICAL_PROJECT_ID,
+        databaseId: CANONICAL_DATABASE_ID,
         controlPlaneIdentity: G3B_REFERENCE_IDENTITIES.controlPlaneCasIdentity,
         executorIdentity: G3B_REFERENCE_IDENTITIES.readOnlyAuditorIdentity,
-        bucketSecurityConfig: buildValidBucketSecurity(),
+        casInfraEvidence: infra,
         uploadTransport: {
           async uploadObjectConditionallyIfGenerationMatchZero() {
             calls++;
@@ -753,9 +697,14 @@ export async function runPrePilotOperationalAuditG3B1ATests(): Promise<{
           }
         }
       });
-      const contract = buildOperationalSignedContract();
       await expectNotAuthorized(
-        () => validateAndConsumeOperationalCasStore({ contract, singleUseStore: store }),
+        () =>
+          validateAndConsumeOperationalCasStore({
+            contract,
+            trustedPolicy: policy,
+            casInfraEvidence: infra,
+            singleUseStore: store
+          }),
         'CAS_RESERVATION_AMBIGUOUS_OR_UNAVAILABLE',
         `Fail-closed em ${outcome}`
       );
@@ -767,19 +716,23 @@ export async function runPrePilotOperationalAuditG3B1ATests(): Promise<{
 
   // G3B1A-14
   await record('G3B1A-14', '[MOCK][D] erros HTTP 401, 403 e falha de rede no CAS falham fechados', async () => {
+    const policy = createTrustedPolicy();
     const outcomes: CloudStorageConditionalUploadResponse[] = [
       { outcome: 'UNAUTHORIZED', httpStatus: 401 },
       { outcome: 'FORBIDDEN', httpStatus: 403 },
       { outcome: 'NETWORK_ERROR', reason: 'ECONNRESET' }
     ];
     for (const res of outcomes) {
+      const contract = buildOperationalSignedContract();
+      const infra = buildValidOperationalCasInfraEvidence(contract, policy);
       const store = new CloudStorageSingleUseExecutionStore({
         bucketName: TEST_CAS_BUCKET,
         expectedBucketName: TEST_CAS_BUCKET,
         projectId: CANONICAL_PROJECT_ID,
+        databaseId: CANONICAL_DATABASE_ID,
         controlPlaneIdentity: G3B_REFERENCE_IDENTITIES.controlPlaneCasIdentity,
         executorIdentity: G3B_REFERENCE_IDENTITIES.readOnlyAuditorIdentity,
-        bucketSecurityConfig: buildValidBucketSecurity(),
+        casInfraEvidence: infra,
         uploadTransport: {
           async uploadObjectConditionallyIfGenerationMatchZero() {
             return res;
@@ -787,7 +740,13 @@ export async function runPrePilotOperationalAuditG3B1ATests(): Promise<{
         }
       });
       await expectNotAuthorized(
-        () => validateAndConsumeOperationalCasStore({ contract: buildOperationalSignedContract(), singleUseStore: store }),
+        () =>
+          validateAndConsumeOperationalCasStore({
+            contract,
+            trustedPolicy: policy,
+            casInfraEvidence: infra,
+            singleUseStore: store
+          }),
         'CAS_RESERVATION_AMBIGUOUS_OR_UNAVAILABLE',
         `Erro ${res.outcome}`
       );
@@ -796,7 +755,11 @@ export async function runPrePilotOperationalAuditG3B1ATests(): Promise<{
 
   // G3B1A-15
   await record('G3B1A-15', '[UNIT][D] rejeita bucket CAS divergente e projeto divergente', async () => {
+    const policy = createTrustedPolicy();
     const transport = new InMemorySimulatedGcsConditionalTransport();
+    const contract = buildOperationalSignedContract();
+    const infra = buildValidOperationalCasInfraEvidence(contract, policy);
+
     await expectNotAuthorized(
       () =>
         Promise.resolve().then(
@@ -805,9 +768,10 @@ export async function runPrePilotOperationalAuditG3B1ATests(): Promise<{
               bucketName: 'other-bucket',
               expectedBucketName: TEST_CAS_BUCKET,
               projectId: CANONICAL_PROJECT_ID,
+              databaseId: CANONICAL_DATABASE_ID,
               controlPlaneIdentity: G3B_REFERENCE_IDENTITIES.controlPlaneCasIdentity,
               executorIdentity: G3B_REFERENCE_IDENTITIES.readOnlyAuditorIdentity,
-              bucketSecurityConfig: buildValidBucketSecurity(),
+              casInfraEvidence: infra,
               uploadTransport: transport
             })
         ),
@@ -823,9 +787,10 @@ export async function runPrePilotOperationalAuditG3B1ATests(): Promise<{
               bucketName: TEST_CAS_BUCKET,
               expectedBucketName: TEST_CAS_BUCKET,
               projectId: 'wrong-project',
+              databaseId: CANONICAL_DATABASE_ID,
               controlPlaneIdentity: G3B_REFERENCE_IDENTITIES.controlPlaneCasIdentity,
               executorIdentity: G3B_REFERENCE_IDENTITIES.readOnlyAuditorIdentity,
-              bucketSecurityConfig: buildValidBucketSecurity(),
+              casInfraEvidence: infra,
               uploadTransport: transport
             })
         ),
@@ -837,9 +802,10 @@ export async function runPrePilotOperationalAuditG3B1ATests(): Promise<{
       bucketName: TEST_CAS_BUCKET,
       expectedBucketName: TEST_CAS_BUCKET,
       projectId: CANONICAL_PROJECT_ID,
+      databaseId: CANONICAL_DATABASE_ID,
       controlPlaneIdentity: G3B_REFERENCE_IDENTITIES.controlPlaneCasIdentity,
       executorIdentity: G3B_REFERENCE_IDENTITIES.readOnlyAuditorIdentity,
-      bucketSecurityConfig: buildValidBucketSecurity(),
+      casInfraEvidence: infra,
       uploadTransport: {
         async uploadObjectConditionallyIfGenerationMatchZero(req) {
           return {
@@ -855,7 +821,9 @@ export async function runPrePilotOperationalAuditG3B1ATests(): Promise<{
     await expectNotAuthorized(
       () =>
         validateAndConsumeOperationalCasStore({
-          contract: buildOperationalSignedContract(),
+          contract,
+          trustedPolicy: policy,
+          casInfraEvidence: infra,
           singleUseStore: mismatchedResponseStore
         }),
       'CAS_BUCKET_MISMATCH',
@@ -865,6 +833,7 @@ export async function runPrePilotOperationalAuditG3B1ATests(): Promise<{
 
   // G3B1A-16
   await record('G3B1A-16', '[UNIT][D] bloqueia path traversal em executionId/authorizationId e proibe PII/segredos no payload CAS', async () => {
+    const policy = createTrustedPolicy();
     for (const badId of ['../secret', 'foo/bar', 'a\\b', 'exec with space', '']) {
       await expectNotAuthorized(
         () => Promise.resolve().then(() => buildDeterministicCasObjectName(badId)),
@@ -875,13 +844,16 @@ export async function runPrePilotOperationalAuditG3B1ATests(): Promise<{
 
     let capturedBody = '';
     const baseTransport = new InMemorySimulatedGcsConditionalTransport();
+    const contract = buildOperationalSignedContract();
+    const infra = buildValidOperationalCasInfraEvidence(contract, policy);
     const store = new CloudStorageSingleUseExecutionStore({
       bucketName: TEST_CAS_BUCKET,
       expectedBucketName: TEST_CAS_BUCKET,
       projectId: CANONICAL_PROJECT_ID,
+      databaseId: CANONICAL_DATABASE_ID,
       controlPlaneIdentity: G3B_REFERENCE_IDENTITIES.controlPlaneCasIdentity,
       executorIdentity: G3B_REFERENCE_IDENTITIES.readOnlyAuditorIdentity,
-      bucketSecurityConfig: buildValidBucketSecurity(),
+      casInfraEvidence: infra,
       uploadTransport: {
         async uploadObjectConditionallyIfGenerationMatchZero(req) {
           capturedBody = req.bodyJson;
@@ -890,7 +862,9 @@ export async function runPrePilotOperationalAuditG3B1ATests(): Promise<{
       }
     });
     await validateAndConsumeOperationalCasStore({
-      contract: buildOperationalSignedContract(),
+      contract,
+      trustedPolicy: policy,
+      casInfraEvidence: infra,
       singleUseStore: store
     });
     for (const forbidden of ['PRIVATE KEY', 'Bearer ', 'fcmToken', 'email', 'phone']) {
@@ -902,11 +876,13 @@ export async function runPrePilotOperationalAuditG3B1ATests(): Promise<{
 
   // G3B1A-17
   await record('G3B1A-17', '[UNIT][D] exige UBLA, Public Access Prevention e Retention >= 7200s e zero metodos de delete no CAS', async () => {
+    const policy = createTrustedPolicy();
+    const contract = buildOperationalSignedContract();
     const transport = new InMemorySimulatedGcsConditionalTransport();
     for (const badSec of [
-      buildValidBucketSecurity({ uniformBucketLevelAccess: false }),
-      buildValidBucketSecurity({ publicAccessPreventionEnforced: false }),
-      buildValidBucketSecurity({ retentionPolicySeconds: 600 })
+      buildValidOperationalCasInfraEvidence(contract, policy, { uniformBucketLevelAccess: false }),
+      buildValidOperationalCasInfraEvidence(contract, policy, { publicAccessPreventionEnforced: false }),
+      buildValidOperationalCasInfraEvidence(contract, policy, { retentionPolicySeconds: 600 })
     ]) {
       await expectNotAuthorized(
         () =>
@@ -916,14 +892,15 @@ export async function runPrePilotOperationalAuditG3B1ATests(): Promise<{
                 bucketName: TEST_CAS_BUCKET,
                 expectedBucketName: TEST_CAS_BUCKET,
                 projectId: CANONICAL_PROJECT_ID,
+                databaseId: CANONICAL_DATABASE_ID,
                 controlPlaneIdentity: G3B_REFERENCE_IDENTITIES.controlPlaneCasIdentity,
                 executorIdentity: G3B_REFERENCE_IDENTITIES.readOnlyAuditorIdentity,
-                bucketSecurityConfig: badSec,
+                casInfraEvidence: badSec,
                 uploadTransport: transport
               })
           ),
         'REPLAY_STORE_REQUIRED',
-        `Segurança insuficiente bucket: ${JSON.stringify(badSec)}`
+        'Segurança insuficiente bucket CAS'
       );
     }
 
@@ -941,7 +918,7 @@ export async function runPrePilotOperationalAuditG3B1ATests(): Promise<{
     });
     await expectNotAuthorized(
       () =>
-        OperationalRemoteAuditOrchestrator.runOperationalPipelineLocalDryTestHarness({
+        runOperationalPipelineLocalDryTestHarness({
           contract: selfCtrlContract,
           expectedCodeVersion: APPROVED_COMMIT_SHA,
           runtimeProvenance: buildValidProvenance(),
@@ -949,15 +926,7 @@ export async function runPrePilotOperationalAuditG3B1ATests(): Promise<{
             expectedControlPlaneIdentity: G3B_REFERENCE_IDENTITIES.readOnlyAuditorIdentity
           }),
           preflightChecker: { async inspectOperationalRuntimeIdentity() { return buildValidOperationalIamEvidence(selfCtrlContract); } },
-          singleUseStore: new CloudStorageSingleUseExecutionStore({
-            bucketName: TEST_CAS_BUCKET,
-            expectedBucketName: TEST_CAS_BUCKET,
-            projectId: CANONICAL_PROJECT_ID,
-            controlPlaneIdentity: G3B_REFERENCE_IDENTITIES.controlPlaneCasIdentity,
-            executorIdentity: G3B_REFERENCE_IDENTITIES.readOnlyAuditorIdentity,
-            bucketSecurityConfig: buildValidBucketSecurity(),
-            uploadTransport: new InMemorySimulatedGcsConditionalTransport()
-          }),
+          casUploadTransport: new InMemorySimulatedGcsConditionalTransport(),
           readOnlyTransport: createFakeReadOnlyTransport()
         }),
       'ISSUER_EXECUTOR_SEPARATION_VIOLATION',
@@ -994,21 +963,13 @@ export async function runPrePilotOperationalAuditG3B1ATests(): Promise<{
 
     await expectNotAuthorized(
       () =>
-        OperationalRemoteAuditOrchestrator.runOperationalPipelineLocalDryTestHarness({
+        runOperationalPipelineLocalDryTestHarness({
           contract: tamperedLimits,
           expectedCodeVersion: APPROVED_COMMIT_SHA,
           runtimeProvenance: buildValidProvenance(),
           trustedPolicy: policy,
           preflightChecker: { async inspectOperationalRuntimeIdentity() { return buildValidOperationalIamEvidence(tamperedLimits); } },
-          singleUseStore: new CloudStorageSingleUseExecutionStore({
-            bucketName: TEST_CAS_BUCKET,
-            expectedBucketName: TEST_CAS_BUCKET,
-            projectId: CANONICAL_PROJECT_ID,
-            controlPlaneIdentity: G3B_REFERENCE_IDENTITIES.controlPlaneCasIdentity,
-            executorIdentity: G3B_REFERENCE_IDENTITIES.readOnlyAuditorIdentity,
-            bucketSecurityConfig: buildValidBucketSecurity(),
-            uploadTransport: new InMemorySimulatedGcsConditionalTransport()
-          }),
+          casUploadTransport: new InMemorySimulatedGcsConditionalTransport(),
           readOnlyTransport: createFakeReadOnlyTransport()
         }),
       'INVALID_SIGNATURE',
@@ -1104,7 +1065,7 @@ export async function runPrePilotOperationalAuditG3B1ATests(): Promise<{
     let casCalls = 0;
     await expectNotAuthorized(
       () =>
-        OperationalRemoteAuditOrchestrator.runOperationalPipelineLocalDryTestHarness({
+        runOperationalPipelineLocalDryTestHarness({
           contract,
           expectedCodeVersion: APPROVED_COMMIT_SHA,
           runtimeProvenance: buildValidProvenance(),
@@ -1114,10 +1075,10 @@ export async function runPrePilotOperationalAuditG3B1ATests(): Promise<{
               return buildValidOperationalIamEvidence(contract, { hasUnknownOrInconclusivePermissions: true });
             }
           },
-          singleUseStore: {
-            async reserveSingleUseExecution() {
+          casUploadTransport: {
+            async uploadObjectConditionallyIfGenerationMatchZero() {
               casCalls++;
-              return { reserved: true, storeKind: 'EXTERNAL_PERSISTENT_CAS_STORE', persistenceVerified: true };
+              return { outcome: 'TIMEOUT' };
             }
           },
           readOnlyTransport: createFakeReadOnlyTransport({
@@ -1132,15 +1093,16 @@ export async function runPrePilotOperationalAuditG3B1ATests(): Promise<{
     );
 
     // Falha no CAS (412) -> zero leituras
-    const transport = new InMemorySimulatedGcsConditionalTransport();
+    const infra = buildValidOperationalCasInfraEvidence(contract, policy);
     const store = new CloudStorageSingleUseExecutionStore({
       bucketName: TEST_CAS_BUCKET,
       expectedBucketName: TEST_CAS_BUCKET,
       projectId: CANONICAL_PROJECT_ID,
+      databaseId: CANONICAL_DATABASE_ID,
       controlPlaneIdentity: G3B_REFERENCE_IDENTITIES.controlPlaneCasIdentity,
       executorIdentity: G3B_REFERENCE_IDENTITIES.readOnlyAuditorIdentity,
-      bucketSecurityConfig: buildValidBucketSecurity(),
-      uploadTransport: transport
+      casInfraEvidence: infra,
+      uploadTransport: new InMemorySimulatedGcsConditionalTransport()
     });
     await store.reserveSingleUseExecution({
       executionId: contract.executionId,
@@ -1151,7 +1113,7 @@ export async function runPrePilotOperationalAuditG3B1ATests(): Promise<{
     });
     await expectNotAuthorized(
       () =>
-        OperationalRemoteAuditOrchestrator.runOperationalPipelineLocalDryTestHarness({
+        runOperationalPipelineLocalDryTestHarness({
           contract,
           expectedCodeVersion: APPROVED_COMMIT_SHA,
           runtimeProvenance: buildValidProvenance(),
@@ -1159,6 +1121,11 @@ export async function runPrePilotOperationalAuditG3B1ATests(): Promise<{
           preflightChecker: {
             async inspectOperationalRuntimeIdentity() {
               return buildValidOperationalIamEvidence(contract);
+            }
+          },
+          casInfraVerifier: {
+            async verifyCasBucketAndControlPlaneBinding() {
+              return infra;
             }
           },
           singleUseStore: store,
@@ -1196,25 +1163,16 @@ export async function runPrePilotOperationalAuditG3B1ATests(): Promise<{
 
     const policy = createTrustedPolicy();
     const contract = buildOperationalSignedContract();
-    const store = new CloudStorageSingleUseExecutionStore({
-      bucketName: TEST_CAS_BUCKET,
-      expectedBucketName: TEST_CAS_BUCKET,
-      projectId: CANONICAL_PROJECT_ID,
-      controlPlaneIdentity: G3B_REFERENCE_IDENTITIES.controlPlaneCasIdentity,
-      executorIdentity: G3B_REFERENCE_IDENTITIES.readOnlyAuditorIdentity,
-      bucketSecurityConfig: buildValidBucketSecurity(),
-      uploadTransport: new InMemorySimulatedGcsConditionalTransport()
-    });
 
     await expectNotAuthorized(
       () =>
-        OperationalRemoteAuditOrchestrator.runOperationalPipelineLocalDryTestHarness({
+        runOperationalPipelineLocalDryTestHarness({
           contract,
           expectedCodeVersion: APPROVED_COMMIT_SHA,
           runtimeProvenance: buildValidProvenance(),
           trustedPolicy: policy,
           preflightChecker: { async inspectOperationalRuntimeIdentity() { return buildValidOperationalIamEvidence(contract); } },
-          singleUseStore: store,
+          casUploadTransport: new InMemorySimulatedGcsConditionalTransport(),
           readOnlyTransport: createFakeReadOnlyTransport(),
           requestedLimitsOverride: { maxConcurrency: 3 },
           env: {}
@@ -1273,17 +1231,8 @@ export async function runPrePilotOperationalAuditG3B1ATests(): Promise<{
     const contract = buildOperationalSignedContract({
       limits: { ...G3B_RECOMMENDED_INITIAL_LIMITS, pageSize: 1 }
     });
-    const store = new CloudStorageSingleUseExecutionStore({
-      bucketName: TEST_CAS_BUCKET,
-      expectedBucketName: TEST_CAS_BUCKET,
-      projectId: CANONICAL_PROJECT_ID,
-      controlPlaneIdentity: G3B_REFERENCE_IDENTITIES.controlPlaneCasIdentity,
-      executorIdentity: G3B_REFERENCE_IDENTITIES.readOnlyAuditorIdentity,
-      bucketSecurityConfig: buildValidBucketSecurity(),
-      uploadTransport: new InMemorySimulatedGcsConditionalTransport()
-    });
 
-    const out = await OperationalRemoteAuditOrchestrator.runOperationalPipelineLocalDryTestHarness({
+    const out = await runOperationalPipelineLocalDryTestHarness({
       contract,
       expectedCodeVersion: APPROVED_COMMIT_SHA,
       runtimeProvenance: buildValidProvenance(),
@@ -1293,7 +1242,7 @@ export async function runPrePilotOperationalAuditG3B1ATests(): Promise<{
           return buildValidOperationalIamEvidence(contract);
         }
       },
-      singleUseStore: store,
+      casUploadTransport: new InMemorySimulatedGcsConditionalTransport(),
       readOnlyTransport: createFakeReadOnlyTransport(),
       env: {}
     });
@@ -1322,25 +1271,16 @@ export async function runPrePilotOperationalAuditG3B1ATests(): Promise<{
   await record('G3B1A-27', '[UNIT][G] rejeita bypass flags, env vars isoladas e FIRESTORE_EMULATOR_HOST no pipeline operacional', async () => {
     const policy = createTrustedPolicy();
     const contract = buildOperationalSignedContract();
-    const store = new CloudStorageSingleUseExecutionStore({
-      bucketName: TEST_CAS_BUCKET,
-      expectedBucketName: TEST_CAS_BUCKET,
-      projectId: CANONICAL_PROJECT_ID,
-      controlPlaneIdentity: G3B_REFERENCE_IDENTITIES.controlPlaneCasIdentity,
-      executorIdentity: G3B_REFERENCE_IDENTITIES.readOnlyAuditorIdentity,
-      bucketSecurityConfig: buildValidBucketSecurity(),
-      uploadTransport: new InMemorySimulatedGcsConditionalTransport()
-    });
 
     await expectNotAuthorized(
       () =>
-        OperationalRemoteAuditOrchestrator.runOperationalPipelineLocalDryTestHarness({
+        runOperationalPipelineLocalDryTestHarness({
           contract,
           expectedCodeVersion: APPROVED_COMMIT_SHA,
           runtimeProvenance: buildValidProvenance(),
           trustedPolicy: policy,
           preflightChecker: { async inspectOperationalRuntimeIdentity() { return buildValidOperationalIamEvidence(contract); } },
-          singleUseStore: store,
+          casUploadTransport: new InMemorySimulatedGcsConditionalTransport(),
           readOnlyTransport: createFakeReadOnlyTransport(),
           rawInputFlags: { allowRemoteReadOnly: true },
           env: {}
@@ -1351,13 +1291,13 @@ export async function runPrePilotOperationalAuditG3B1ATests(): Promise<{
 
     await expectNotAuthorized(
       () =>
-        OperationalRemoteAuditOrchestrator.runOperationalPipelineLocalDryTestHarness({
+        runOperationalPipelineLocalDryTestHarness({
           contract,
           expectedCodeVersion: APPROVED_COMMIT_SHA,
           runtimeProvenance: buildValidProvenance(),
           trustedPolicy: policy,
           preflightChecker: { async inspectOperationalRuntimeIdentity() { return buildValidOperationalIamEvidence(contract); } },
-          singleUseStore: store,
+          casUploadTransport: new InMemorySimulatedGcsConditionalTransport(),
           readOnlyTransport: createFakeReadOnlyTransport(),
           env: { FIRESTORE_EMULATOR_HOST: '127.0.0.1:8088' }
         }),
@@ -1435,6 +1375,762 @@ export async function runPrePilotOperationalAuditG3B1ATests(): Promise<{
     const runbook = fs.readFileSync(path.join(docsDir, 'B55_PRE_PILOT_G3B_READONLY_AUDIT_RUNBOOK.md'), 'utf-8');
     if (!runbook.includes('ifGenerationMatch=0') || !runbook.includes('casajunto-g3b-cas-controller') || !runbook.includes('250') || !runbook.includes('350')) {
       throw new Error('Runbook G3-B não está alinhado com o modelo G3-B.1A.');
+    }
+  });
+
+  // =========================================================================
+  // HARDENING G3-B.1A-HF1 (BLOCOS A..F)
+  // =========================================================================
+
+  // G3B1A-HF1-01
+  await record('G3B1A-HF1-01', '[INTEGRATION-LOCAL][HF1-A] autorizacao expirada durante preflight IAM aborta com 0 leituras', async () => {
+    const policy = createTrustedPolicy();
+    const baseMs = Date.now();
+    let virtualNowMs = baseMs;
+    const contract = buildOperationalSignedContract({
+      issuedAt: new Date(baseMs - 10_000).toISOString(),
+      expiresAt: new Date(baseMs + 5_000).toISOString()
+    });
+    let businessReads = 0;
+
+    await expectNotAuthorized(
+      () =>
+        runOperationalPipelineLocalDryTestHarness({
+          contract,
+          expectedCodeVersion: APPROVED_COMMIT_SHA,
+          runtimeProvenance: buildValidProvenance(),
+          trustedPolicy: policy,
+          testClockNowMs: () => virtualNowMs,
+          preflightChecker: {
+            async inspectOperationalRuntimeIdentity() {
+              const ev = buildValidOperationalIamEvidence(contract, {
+                verifiedAt: new Date(baseMs - 2_000).toISOString(),
+                validUntil: new Date(baseMs + 300_000).toISOString()
+              });
+              // Simula passagem do tempo expirando o contrato durante o preflight
+              virtualNowMs = baseMs + 6_000;
+              return ev;
+            }
+          },
+          casUploadTransport: new InMemorySimulatedGcsConditionalTransport(),
+          readOnlyTransport: createFakeReadOnlyTransport({ onFetch: () => { businessReads++; } }),
+          env: {}
+        }),
+      'EXPIRED_OR_INVALID_TIMESTAMP',
+      'Expiração durante preflight IAM'
+    );
+    if (businessReads !== 0) {
+      throw new Error(`Esperado 0 leituras após expiração no preflight, obteve ${businessReads}`);
+    }
+  });
+
+  // G3B1A-HF1-02
+  await record('G3B1A-HF1-02', '[INTEGRATION-LOCAL][HF1-A] autorizacao expirada durante reserva CAS aborta antes da leitura (0 reads) e executionId segue invalidado para replay', async () => {
+    const policy = createTrustedPolicy();
+    const baseMs = Date.now();
+    let virtualNowMs = baseMs;
+    const contract = buildOperationalSignedContract({
+      issuedAt: new Date(baseMs - 10_000).toISOString(),
+      expiresAt: new Date(baseMs + 5_000).toISOString()
+    });
+    const baseCasTransport = new InMemorySimulatedGcsConditionalTransport();
+    let businessReads = 0;
+
+    await expectNotAuthorized(
+      () =>
+        runOperationalPipelineLocalDryTestHarness({
+          contract,
+          expectedCodeVersion: APPROVED_COMMIT_SHA,
+          runtimeProvenance: buildValidProvenance(),
+          trustedPolicy: policy,
+          testClockNowMs: () => virtualNowMs,
+          preflightChecker: {
+            async inspectOperationalRuntimeIdentity() {
+              return buildValidOperationalIamEvidence(contract, {
+                verifiedAt: new Date(baseMs - 2_000).toISOString(),
+                validUntil: new Date(baseMs + 300_000).toISOString()
+              });
+            }
+          },
+          casInfraVerifier: {
+            async verifyCasBucketAndControlPlaneBinding() {
+              return buildValidOperationalCasInfraEvidence(contract, policy, {}, baseMs);
+            }
+          },
+          casUploadTransport: {
+            async uploadObjectConditionallyIfGenerationMatchZero(req) {
+              const res = await baseCasTransport.uploadObjectConditionallyIfGenerationMatchZero(req);
+              // Avança o relógio além de expiresAt após o consumo no CAS e antes da 1ª leitura
+              virtualNowMs = baseMs + 6_000;
+              return res;
+            }
+          },
+          readOnlyTransport: createFakeReadOnlyTransport({ onFetch: () => { businessReads++; } }),
+          env: {}
+        }),
+      'EXPIRED_OR_INVALID_TIMESTAMP',
+      'Revalidação pós-CAS antes da 1ª leitura'
+    );
+    if (businessReads !== 0) {
+      throw new Error(`Esperado 0 leituras após expiração pós-CAS, obteve ${businessReads}`);
+    }
+
+    // Reutilização com o mesmo executionId (ainda dentro de uma janela válida simulada) DEVE continuar bloqueada como REPLAY_EXECUTION_ID!
+    virtualNowMs = baseMs;
+    await expectNotAuthorized(
+      () =>
+        runOperationalPipelineLocalDryTestHarness({
+          contract,
+          expectedCodeVersion: APPROVED_COMMIT_SHA,
+          runtimeProvenance: buildValidProvenance(),
+          trustedPolicy: policy,
+          testClockNowMs: () => virtualNowMs,
+          preflightChecker: {
+            async inspectOperationalRuntimeIdentity() {
+              return buildValidOperationalIamEvidence(contract, {
+                verifiedAt: new Date(baseMs - 2_000).toISOString(),
+                validUntil: new Date(baseMs + 300_000).toISOString()
+              });
+            }
+          },
+          casInfraVerifier: {
+            async verifyCasBucketAndControlPlaneBinding() {
+              return buildValidOperationalCasInfraEvidence(contract, policy, {}, baseMs);
+            }
+          },
+          casUploadTransport: baseCasTransport,
+          readOnlyTransport: createFakeReadOnlyTransport({ onFetch: () => { businessReads++; } }),
+          env: {}
+        }),
+      'REPLAY_EXECUTION_ID',
+      'Consumo CAS persiste bloqueando replay após aborto pré-leitura'
+    );
+    if (businessReads !== 0) {
+      throw new Error(`Esperado 0 leituras no replay pós-aborto, obteve ${businessReads}`);
+    }
+  });
+
+  // G3B1A-HF1-03
+  await record('G3B1A-HF1-03', '[INTEGRATION-LOCAL][HF1-A] evidencia IAM expirada apos reserva CAS e antes da 1a leitura aborta com 0 reads', async () => {
+    const policy = createTrustedPolicy();
+    const baseMs = Date.now();
+    let virtualNowMs = baseMs;
+    const contract = buildOperationalSignedContract({
+      issuedAt: new Date(baseMs - 10_000).toISOString(),
+      expiresAt: new Date(baseMs + 30 * 60_000).toISOString()
+    });
+    const baseCasTransport = new InMemorySimulatedGcsConditionalTransport();
+    let businessReads = 0;
+
+    await expectNotAuthorized(
+      () =>
+        runOperationalPipelineLocalDryTestHarness({
+          contract,
+          expectedCodeVersion: APPROVED_COMMIT_SHA,
+          runtimeProvenance: buildValidProvenance(),
+          trustedPolicy: policy,
+          testClockNowMs: () => virtualNowMs,
+          preflightChecker: {
+            async inspectOperationalRuntimeIdentity() {
+              return buildValidOperationalIamEvidence(contract, {
+                verifiedAt: new Date(baseMs - 2_000).toISOString(),
+                validUntil: new Date(baseMs + 4_000).toISOString()
+              });
+            }
+          },
+          casInfraVerifier: {
+            async verifyCasBucketAndControlPlaneBinding() {
+              return buildValidOperationalCasInfraEvidence(contract, policy, {}, baseMs);
+            }
+          },
+          casUploadTransport: {
+            async uploadObjectConditionallyIfGenerationMatchZero(req) {
+              const res = await baseCasTransport.uploadObjectConditionallyIfGenerationMatchZero(req);
+              // Evidência IAM expira antes da primeira leitura enquanto o contrato ainda está dentro do prazo
+              virtualNowMs = baseMs + 5_000;
+              return res;
+            }
+          },
+          readOnlyTransport: createFakeReadOnlyTransport({ onFetch: () => { businessReads++; } }),
+          env: {}
+        }),
+      'IAM_PREFLIGHT_REJECTED',
+      'Evidência IAM expirada antes da 1ª leitura'
+    );
+    if (businessReads !== 0) {
+      throw new Error(`Esperado 0 leituras quando evidência IAM expira antes da leitura, obteve ${businessReads}`);
+    }
+  });
+
+  // G3B1A-HF1-04
+  await record('G3B1A-HF1-04', '[INTEGRATION-LOCAL][HF1-A] expiracao durante coleta interrompe com AUTH_WINDOW_EXPIRED, 0 novas queries e 0 retries apos vencimento', async () => {
+    const policy = createTrustedPolicy();
+    const baseMs = Date.now();
+    let virtualNowMs = baseMs;
+    const contract = buildOperationalSignedContract({
+      issuedAt: new Date(baseMs - 10_000).toISOString(),
+      expiresAt: new Date(baseMs + 10_000).toISOString(),
+      limits: { ...G3B_RECOMMENDED_INITIAL_LIMITS, pageSize: 1, maxRetries: 1 }
+    });
+
+    let queriesAfterExpiry = 0;
+    let callsTotal = 0;
+    const baseTransport = createFakeReadOnlyTransport({
+      onFetch: () => {
+        callsTotal++;
+        if (virtualNowMs >= baseMs + 10_000) {
+          queriesAfterExpiry++;
+        }
+        // Na primeira consulta, o relógio avança além da expiração e falha para testar bloqueio de retry e novas queries
+        if (callsTotal === 1) {
+          virtualNowMs = baseMs + 12_000;
+        }
+      }
+    });
+
+    const out = await runOperationalPipelineLocalDryTestHarness({
+      contract,
+      expectedCodeVersion: APPROVED_COMMIT_SHA,
+      runtimeProvenance: buildValidProvenance(),
+      trustedPolicy: policy,
+      testClockNowMs: () => virtualNowMs,
+      preflightChecker: {
+        async inspectOperationalRuntimeIdentity() {
+          return buildValidOperationalIamEvidence(contract, {
+            verifiedAt: new Date(baseMs - 2_000).toISOString(),
+            validUntil: new Date(baseMs + 300_000).toISOString()
+          });
+        }
+      },
+      casInfraVerifier: {
+        async verifyCasBucketAndControlPlaneBinding() {
+          return buildValidOperationalCasInfraEvidence(contract, policy, {}, baseMs);
+        }
+      },
+      casUploadTransport: new InMemorySimulatedGcsConditionalTransport(),
+      readOnlyTransport: {
+        isLiveRemoteTransport: false,
+        async fetchCollectionPage(req) {
+          const r = await baseTransport.fetchCollectionPage(req);
+          if (callsTotal === 1) {
+            throw new Error('SIMULATED_TRANSIENT_FAILURE_AT_EXPIRY');
+          }
+          return r;
+        }
+      },
+      env: {}
+    });
+
+    if (
+      out.report.executionMetrics.abortReason !== 'AUTH_WINDOW_EXPIRED' ||
+      !out.report.executionMetrics.isPartialReport ||
+      out.report.executiveSummary.deployGateRecommendation !== 'BLOCKED_PARTIAL_OR_TIMEOUT'
+    ) {
+      throw new Error(`Esperado aborto parcial AUTH_WINDOW_EXPIRED, obteve ${out.report.executionMetrics.abortReason}`);
+    }
+    if (out.report.executionMetrics.retriesExecuted !== 0 || queriesAfterExpiry !== 0 || callsTotal !== 1) {
+      throw new Error(
+        `Nenhuma nova consulta ou retry pode iniciar após expiração: retries=${out.report.executionMetrics.retriesExecuted}, afterExpiry=${queriesAfterExpiry}, calls=${callsTotal}`
+      );
+    }
+  });
+
+  // G3B1A-HF1-05
+  await record('G3B1A-HF1-05', '[UNIT][HF1-A] limita duracao a janela restante e fluxo operacional rejeita relogio arbitrario do executor', async () => {
+    const policy = createTrustedPolicy();
+    const baseMs = Date.now();
+    const contract = buildOperationalSignedContract({
+      issuedAt: new Date(baseMs - 10_000).toISOString(),
+      expiresAt: new Date(baseMs + 25_000).toISOString(),
+      limits: { ...G3B_RECOMMENDED_INITIAL_LIMITS, maxDurationMs: 60_000 }
+    });
+    const iamEv = buildValidOperationalIamEvidence(contract, {
+      verifiedAt: new Date(baseMs - 1_000).toISOString(),
+      validUntil: new Date(baseMs + 15 * 60_000).toISOString()
+    });
+
+    const out = await runOperationalPipelineLocalDryTestHarness({
+      contract,
+      expectedCodeVersion: APPROVED_COMMIT_SHA,
+      runtimeProvenance: buildValidProvenance(),
+      trustedPolicy: policy,
+      testClockNowMs: () => baseMs,
+      preflightChecker: { async inspectOperationalRuntimeIdentity() { return iamEv; } },
+      casInfraVerifier: { async verifyCasBucketAndControlPlaneBinding() { return buildValidOperationalCasInfraEvidence(contract, policy, {}, baseMs); } },
+      casUploadTransport: new InMemorySimulatedGcsConditionalTransport(),
+      readOnlyTransport: createFakeReadOnlyTransport(),
+      env: {}
+    });
+
+    if (out.temporalRevalidation.effectiveMaxDurationMs > 25_000 || out.report.executionMetrics.limitsApplied.maxDurationMs > 25_000) {
+      throw new Error(`maxDurationMs deveria ser limitado a 25000ms, obteve ${out.report.executionMetrics.limitsApplied.maxDurationMs}`);
+    }
+
+    // Fluxo operacional real deve recusar relógio/horário injetado pelo executor
+    await expectNotAuthorized(
+      () =>
+        Promise.resolve().then(() =>
+          revalidateTemporalStateBeforeRead({
+            contract,
+            iamEvidence: iamEv,
+            appliedLimits: contract.limits,
+            ...({ now: new Date(baseMs - 1000) } as Record<string, unknown>)
+          })
+        ),
+      'EXPIRED_OR_INVALID_TIMESTAMP',
+      'Relógio arbitrário rejeitado em revalidateTemporalStateBeforeRead'
+    );
+
+    await expectNotAuthorized(
+      () =>
+        validateOperationalIamPreflight({
+          contract,
+          trustedPolicy: policy,
+          preflightChecker: { async inspectOperationalRuntimeIdentity() { return iamEv; } },
+          ...({ clock: () => baseMs } as Record<string, unknown>)
+        }),
+      'EXPIRED_OR_INVALID_TIMESTAMP',
+      'Relógio arbitrário rejeitado em validateOperationalIamPreflight'
+    );
+  });
+
+  // G3B1A-HF1-06
+  await record('G3B1A-HF1-06', '[UNIT][HF1-B] binding CAS rejeita bucket alternativo e identidade control-plane divergente da politica confiavel', async () => {
+    const policy = createTrustedPolicy({ expectedCasBucketName: TEST_CAS_BUCKET });
+    const contract = buildOperationalSignedContract();
+    const infra = buildValidOperationalCasInfraEvidence(contract, policy);
+
+    const altBucketStore = new CloudStorageSingleUseExecutionStore({
+      bucketName: 'alt-bucket-not-in-policy',
+      expectedBucketName: 'alt-bucket-not-in-policy',
+      projectId: CANONICAL_PROJECT_ID,
+      databaseId: CANONICAL_DATABASE_ID,
+      controlPlaneIdentity: G3B_REFERENCE_IDENTITIES.controlPlaneCasIdentity,
+      executorIdentity: G3B_REFERENCE_IDENTITIES.readOnlyAuditorIdentity,
+      casInfraEvidence: { ...infra, bucketName: 'alt-bucket-not-in-policy' },
+      uploadTransport: new InMemorySimulatedGcsConditionalTransport()
+    });
+
+    await expectNotAuthorized(
+      () =>
+        validateAndConsumeOperationalCasStore({
+          contract,
+          trustedPolicy: policy,
+          casInfraEvidence: infra,
+          singleUseStore: altBucketStore
+        }),
+      'CAS_BUCKET_MISMATCH',
+      'Bucket alternativo rejeitado contra política confiável'
+    );
+
+    const wrongCtrlStore = new CloudStorageSingleUseExecutionStore({
+      bucketName: TEST_CAS_BUCKET,
+      expectedBucketName: TEST_CAS_BUCKET,
+      projectId: CANONICAL_PROJECT_ID,
+      databaseId: CANONICAL_DATABASE_ID,
+      controlPlaneIdentity: 'fake-ctrl@trusty-coder-386311.iam.gserviceaccount.com',
+      executorIdentity: G3B_REFERENCE_IDENTITIES.readOnlyAuditorIdentity,
+      casInfraEvidence: { ...infra, controlPlaneIdentity: 'fake-ctrl@trusty-coder-386311.iam.gserviceaccount.com' },
+      uploadTransport: new InMemorySimulatedGcsConditionalTransport()
+    });
+
+    await expectNotAuthorized(
+      () =>
+        validateAndConsumeOperationalCasStore({
+          contract,
+          trustedPolicy: policy,
+          casInfraEvidence: infra,
+          singleUseStore: wrongCtrlStore
+        }),
+      'IDENTITY_MISMATCH',
+      'Control-plane divergente rejeitado no store CAS'
+    );
+  });
+
+  // G3B1A-HF1-07
+  await record('G3B1A-HF1-07', '[UNIT][HF1-B] rejeita store falso autodeclarando EXTERNAL_PERSISTENT_CAS_STORE e HTTP 200 sem vinculo completo', async () => {
+    const policy = createTrustedPolicy();
+    const contract = buildOperationalSignedContract();
+    const infra = buildValidOperationalCasInfraEvidence(contract, policy);
+
+    // Objeto plano forjando storeKind='EXTERNAL_PERSISTENT_CAS_STORE' e persistenceVerified=true deve falhar
+    await expectNotAuthorized(
+      () =>
+        validateAndConsumeOperationalCasStore({
+          contract,
+          trustedPolicy: policy,
+          casInfraEvidence: infra,
+          singleUseStore: {
+            storeKind: 'EXTERNAL_PERSISTENT_CAS_STORE',
+            async reserveSingleUseExecution() {
+              return {
+                reserved: true,
+                storeKind: 'EXTERNAL_PERSISTENT_CAS_STORE',
+                persistenceVerified: true,
+                bucketName: TEST_CAS_BUCKET,
+                objectName: buildDeterministicCasObjectName(contract.executionId),
+                generation: '123',
+                controlPlaneIdentity: policy.expectedControlPlaneIdentity,
+                projectId: CANONICAL_PROJECT_ID,
+                databaseId: CANONICAL_DATABASE_ID
+              };
+            }
+          } as unknown as CloudStorageSingleUseExecutionStore
+        }),
+      'REPLAY_STORE_REQUIRED',
+      'Fake plain store rejeitado sem instância autêntica registrada'
+    );
+
+    // HTTP 200 sem objectName ou generation numérico falha fechado
+    const incompleteHttp200Store = new CloudStorageSingleUseExecutionStore({
+      bucketName: TEST_CAS_BUCKET,
+      expectedBucketName: TEST_CAS_BUCKET,
+      projectId: CANONICAL_PROJECT_ID,
+      databaseId: CANONICAL_DATABASE_ID,
+      controlPlaneIdentity: G3B_REFERENCE_IDENTITIES.controlPlaneCasIdentity,
+      executorIdentity: G3B_REFERENCE_IDENTITIES.readOnlyAuditorIdentity,
+      casInfraEvidence: infra,
+      uploadTransport: {
+        async uploadObjectConditionallyIfGenerationMatchZero() {
+          return {
+            outcome: 'CREATED',
+            httpStatus: 200,
+            bucketName: TEST_CAS_BUCKET,
+            objectName: 'tampered/object/path.json',
+            generation: 'not-numeric'
+          };
+        }
+      }
+    });
+
+    await expectNotAuthorized(
+      () =>
+        validateAndConsumeOperationalCasStore({
+          contract,
+          trustedPolicy: policy,
+          casInfraEvidence: infra,
+          singleUseStore: incompleteHttp200Store
+        }),
+      'CAS_RESERVATION_AMBIGUOUS_OR_UNAVAILABLE',
+      'HTTP 200 sem vínculo válido'
+    );
+  });
+
+  // G3B1A-HF1-08
+  await record('G3B1A-HF1-08', '[MOCK][HF1-B] verificador de infra CAS rejeita evidencia autodeclarada, retencao insuficiente e acesso indevido', async () => {
+    const policy = createTrustedPolicy();
+    const contract = buildOperationalSignedContract();
+
+    const invalidInfraCases = [
+      { verifiedViaControlPlaneApi: false },
+      { evidenceSource: 'SELF_DECLARED' },
+      { retentionPolicySeconds: 3600 },
+      { controlPlaneEffectiveRolesOnBucket: ['roles/storage.objectAdmin'] },
+      { auditorHasAnyBucketAccess: true }
+    ] as const;
+
+    for (const patch of invalidInfraCases) {
+      let rejected = false;
+      try {
+        await verifyOperationalCasInfrastructure({
+          contract,
+          trustedPolicy: policy,
+          infraVerifier: {
+            async verifyCasBucketAndControlPlaneBinding() {
+              return buildValidOperationalCasInfraEvidence(contract, policy, patch);
+            }
+          }
+        });
+      } catch (err) {
+        if (err instanceof RemoteExecutionNotAuthorizedError) {
+          rejected = true;
+        }
+      }
+      if (!rejected) {
+        throw new Error(`Evidência CAS inválida deveria ter sido rejeitada: ${JSON.stringify(patch)}`);
+      }
+    }
+  });
+
+  // G3B1A-HF1-09
+  await record('G3B1A-HF1-09', '[UNIT][HF1-B] bloqueia API live de verificacao da infra CAS antes de qualquer chamada externa', async () => {
+    const policy = createTrustedPolicy();
+    const contract = buildOperationalSignedContract();
+    let liveCalls = 0;
+
+    await expectNotAuthorized(
+      () =>
+        verifyOperationalCasInfrastructure({
+          contract,
+          trustedPolicy: policy,
+          infraVerifier: {
+            isLiveGcpInfraApi: true,
+            async verifyCasBucketAndControlPlaneBinding() {
+              liveCalls++;
+              return buildValidOperationalCasInfraEvidence(contract, policy);
+            }
+          }
+        }),
+      'GATE_G3A_REMOTE_DISABLED',
+      'API live CAS bloqueada neste gate'
+    );
+    if (liveCalls !== 0) {
+      throw new Error(`Esperado 0 chamadas à API live CAS, obteve ${liveCalls}`);
+    }
+  });
+
+  // G3B1A-HF1-10
+  await record('G3B1A-HF1-10', '[UNIT][HF1-C] bloqueio estrutural de SDK/credencial/URL real ocorre ANTES de verificador, preflight ou CAS (sem depender so de boolean)', async () => {
+    const policy = createTrustedPolicy();
+    const contract = buildOperationalSignedContract();
+    let dependencyCalls = 0;
+
+    // Cliente estruturalmente real SEM flag booleana isLiveRemoteTransport=true
+    const structuralRealSdkClient = {
+      isLiveRemoteTransport: false,
+      apiEndpoint: 'https://firestore.googleapis.com/v1',
+      _settings: { projectId: CANONICAL_PROJECT_ID },
+      async getAccessToken() {
+        dependencyCalls++;
+        return { token: 'should-never-run' };
+      },
+      async fetchCollectionPage() {
+        dependencyCalls++;
+        return { items: [], nextCursor: null, hasMore: false, estimatedBillableReads: 1 };
+      }
+    };
+
+    await expectNotAuthorized(
+      () =>
+        runOperationalPipelineLocalDryTestHarness({
+          contract,
+          expectedCodeVersion: APPROVED_COMMIT_SHA,
+          runtimeProvenance: buildValidProvenance(),
+          trustedPolicy: policy,
+          preflightChecker: {
+            async inspectOperationalRuntimeIdentity() {
+              dependencyCalls++;
+              return buildValidOperationalIamEvidence(contract);
+            }
+          },
+          casInfraVerifier: {
+            async verifyCasBucketAndControlPlaneBinding() {
+              dependencyCalls++;
+              return buildValidOperationalCasInfraEvidence(contract, policy);
+            }
+          },
+          casUploadTransport: {
+            async uploadObjectConditionallyIfGenerationMatchZero() {
+              dependencyCalls++;
+              return { outcome: 'TIMEOUT' };
+            }
+          },
+          readOnlyTransport: structuralRealSdkClient as unknown as ReturnType<typeof createFakeReadOnlyTransport>,
+          env: {}
+        }),
+      'GATE_G3A_REMOTE_DISABLED',
+      'Detecção estrutural de SDK/URL real antes de qualquer chamada externa'
+    );
+
+    await expectNotAuthorized(
+      () =>
+        Promise.resolve().then(() =>
+          assertNoRealGcpDependenciesWhenGateDisabled({
+            env: { GOOGLE_APPLICATION_CREDENTIALS: '/tmp/fake-sa.json' },
+            dependencies: [],
+            onLiveCredentialOrSdkAttempted: () => {
+              dependencyCalls++;
+            }
+          })
+        ),
+      'GATE_G3A_REMOTE_DISABLED',
+      'GOOGLE_APPLICATION_CREDENTIALS bloqueado'
+    );
+    // Notice onLiveCredentialOrSdkAttempted incremented only for the explicit callback check
+    if (dependencyCalls !== 1) {
+      throw new Error(`Dependências externas não poderiam ser invocadas (dependencyCalls=${dependencyCalls})`);
+    }
+  });
+
+  // G3B1A-HF1-11
+  await record('G3B1A-HF1-11', '[STATIC][HF1-C] harness de testes isolado em src/tests/, ausente de membershipRemoteAuditOperationalG3B.ts e excluido do build lib/', () => {
+    const opSrc = fs.readFileSync(path.resolve(__dirname, '../services/membershipRemoteAuditOperationalG3B.ts'), 'utf-8');
+    if (
+      opSrc.includes('runOperationalPipelineLocalDryTestHarness') ||
+      opSrc.includes('LOCAL_DEPENDENCY_INJECTION_HARNESS_ONLY') ||
+      opSrc.includes('InMemorySimulatedGcsConditionalTransport')
+    ) {
+      throw new Error('Módulo operacional de produção não pode conter harness local de testes nem adaptadores mock.');
+    }
+
+    const indexSrc = fs.readFileSync(path.resolve(__dirname, '../index.ts'), 'utf-8');
+    if (indexSrc.includes('operationalAuditLocalHarnessG3B1A') || indexSrc.includes('runOperationalPipelineLocalDryTestHarness')) {
+      throw new Error('functions/src/index.ts não pode importar ou exportar harness de teste.');
+    }
+
+    const tsconfig = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../../tsconfig.json'), 'utf-8')) as {
+      exclude?: string[];
+    };
+    if (!tsconfig.exclude?.includes('src/tests')) {
+      throw new Error('functions/tsconfig.json precisa excluir src/tests do build operacional lib/.');
+    }
+  });
+
+  // G3B1A-HF1-12
+  await record('G3B1A-HF1-12', '[UNIT][HF1-D] sanitizacao rigorosa impede vazamento de familyId, userId, PII, tokens ou err.message bruto em erros e logs', async () => {
+    const policy = createTrustedPolicy();
+    const sensitiveStrings = [
+      'fam-juriti-prod',
+      'uid-secret-123',
+      'maria@ruajuriti.com',
+      '+5511999998888',
+      'Bearer ya29.secret-oauth-token',
+      '-----BEGIN PRIVATE KEY-----',
+      'EXEC_SENSITIVE_TOKEN_XYZ',
+      'tampered-bucket-pii@secret.com'
+    ];
+
+    const assertNoLeak = (err: unknown, context: string) => {
+      const text = `${String((err as Error)?.message || '')}\n${String(err)}`;
+      for (const s of sensitiveStrings) {
+        if (text.includes(s)) {
+          throw new Error(`Vazamento detectado em ${context}: contém "${s}"`);
+        }
+      }
+    };
+
+    // 1. familyId inválido com PII
+    const reader = new RemoteFirestoreReadOnlyAuditReader({
+      projectId: CANONICAL_PROJECT_ID,
+      databaseId: CANONICAL_DATABASE_ID,
+      transport: createFakeReadOnlyTransport(),
+      env: {}
+    });
+    try {
+      await reader.listFamilyMembersPage('../fam-juriti-prod/maria@ruajuriti.com', null, 10, 5000);
+      throw new Error('Deveria rejeitar familyId inválido');
+    } catch (err) {
+      assertNoLeak(err, 'assertValidFamilyIdSegment');
+    }
+
+    // 2. Exceção bruta do transporte Firestore com token/PII
+    const leakingReader = new RemoteFirestoreReadOnlyAuditReader({
+      projectId: CANONICAL_PROJECT_ID,
+      databaseId: CANONICAL_DATABASE_ID,
+      transport: {
+        isLiveRemoteTransport: false,
+        async fetchCollectionPage() {
+          throw new Error('SDK 403 on fam-juriti-prod uid-secret-123 Bearer ya29.secret-oauth-token +5511999998888');
+        }
+      },
+      env: {}
+    });
+    try {
+      await leakingReader.listFamiliesPage(null, 10, 5000);
+      throw new Error('Deveria falhar leitura');
+    } catch (err) {
+      assertNoLeak(err, 'RemoteFirestoreReadOnlyAuditReader.listFamiliesPage');
+    }
+
+    // 3. Exceção bruta do transporte CAS com chave privada/PII e resposta bucket divergente
+    const contract = buildOperationalSignedContract({ executionId: 'EXEC_SENSITIVE_TOKEN_XYZ' });
+    const infra = buildValidOperationalCasInfraEvidence(contract, policy);
+    const failingCasStore = new CloudStorageSingleUseExecutionStore({
+      bucketName: TEST_CAS_BUCKET,
+      expectedBucketName: TEST_CAS_BUCKET,
+      projectId: CANONICAL_PROJECT_ID,
+      databaseId: CANONICAL_DATABASE_ID,
+      controlPlaneIdentity: G3B_REFERENCE_IDENTITIES.controlPlaneCasIdentity,
+      executorIdentity: G3B_REFERENCE_IDENTITIES.readOnlyAuditorIdentity,
+      casInfraEvidence: infra,
+      uploadTransport: {
+        async uploadObjectConditionallyIfGenerationMatchZero() {
+          throw new Error('GCS transport error -----BEGIN PRIVATE KEY----- maria@ruajuriti.com');
+        }
+      }
+    });
+    try {
+      await validateAndConsumeOperationalCasStore({
+        contract,
+        trustedPolicy: policy,
+        casInfraEvidence: infra,
+        singleUseStore: failingCasStore
+      });
+      throw new Error('Deveria falhar CAS transport');
+    } catch (err) {
+      assertNoLeak(err, 'CloudStorageSingleUseExecutionStore.catch');
+    }
+
+    // 4. Bucket divergente na resposta CAS e replay de executionId
+    const badBucketCasStore = new CloudStorageSingleUseExecutionStore({
+      bucketName: TEST_CAS_BUCKET,
+      expectedBucketName: TEST_CAS_BUCKET,
+      projectId: CANONICAL_PROJECT_ID,
+      databaseId: CANONICAL_DATABASE_ID,
+      controlPlaneIdentity: G3B_REFERENCE_IDENTITIES.controlPlaneCasIdentity,
+      executorIdentity: G3B_REFERENCE_IDENTITIES.readOnlyAuditorIdentity,
+      casInfraEvidence: infra,
+      uploadTransport: {
+        async uploadObjectConditionallyIfGenerationMatchZero(req) {
+          return {
+            outcome: 'CREATED',
+            httpStatus: 200,
+            bucketName: 'tampered-bucket-pii@secret.com',
+            objectName: req.objectName,
+            generation: '12'
+          };
+        }
+      }
+    });
+    try {
+      await validateAndConsumeOperationalCasStore({
+        contract,
+        trustedPolicy: policy,
+        casInfraEvidence: infra,
+        singleUseStore: badBucketCasStore
+      });
+      throw new Error('Deveria falhar bucket mismatch');
+    } catch (err) {
+      assertNoLeak(err, 'CAS response bucket mismatch');
+    }
+
+    // 5. evidenceSource com PII
+    try {
+      await validateOperationalIamPreflight({
+        contract,
+        trustedPolicy: policy,
+        preflightChecker: {
+          async inspectOperationalRuntimeIdentity() {
+            return buildValidOperationalIamEvidence(contract, {
+              evidenceSource: 'Bearer ya29.secret-oauth-token maria@ruajuriti.com'
+            });
+          }
+        }
+      });
+      throw new Error('Deveria rejeitar evidenceSource inválido');
+    } catch (err) {
+      assertNoLeak(err, 'validateOperationalIamPreflight.evidenceSource');
+    }
+  });
+
+  // G3B1A-HF1-13
+  await record('G3B1A-HF1-13', '[DOCS][HF1-E] docs G3-B.1B e Runbook sem startsWith na IAM Condition e com regras oficiais GCP de preco/Free Tier', () => {
+    const docsDir = path.resolve(__dirname, '../../../docs');
+    const setup = fs.readFileSync(path.join(docsDir, 'B55_PRE_PILOT_G3B1B_GOOGLE_CLOUD_SETUP.md'), 'utf-8');
+    const runbook = fs.readFileSync(path.join(docsDir, 'B55_PRE_PILOT_G3B_READONLY_AUDIT_RUNBOOK.md'), 'utf-8');
+
+    const exactCel = 'resource.service == "firestore.googleapis.com" && resource.type == "firestore.googleapis.com/Database" && resource.name == "projects/trusty-coder-386311/databases/ai-studio-casajunto-a7d5bf10-b348-4406-bdbf-36200cb3f48c"';
+    if (!setup.includes(exactCel) || !runbook.includes('resource.service == "firestore.googleapis.com"')) {
+      throw new Error('Expressão CEL exata de IAM Condition ausente na documentação.');
+    }
+    if (/expression=resource\.name\.startsWith/.test(setup)) {
+      throw new Error('Comando gcloud ainda usa startsWith na IAM Condition.');
+    }
+    if (!setup.includes('Standard') || !setup.includes('Enterprise') || !setup.includes('Free Tier') || !setup.includes('PENDENTE')) {
+      throw new Error('Documentação precisa registrar verificação pendente de região/Edition e regra oficial de Free Tier único por projeto.');
+    }
+    if (!setup.includes('Classe A') || !runbook.includes('Classe A')) {
+      throw new Error('Documentação precisa refletir custo oficial de operações Classe A do GCS.');
     }
   });
 
