@@ -58,6 +58,37 @@ service cloud.firestore {
              (('memberId' in data && data.memberId != null && data.memberId != '') ? data.memberId : null);
     }
 
+    function protectedTimeConsistentOwner(data) {
+      return !('member_id' in data) || !('memberId' in data) || data.member_id == data.memberId;
+    }
+
+    function protectedTimeMemberId(data) {
+      return ('member_id' in data && data.member_id is string && data.member_id.size() > 0)
+        ? data.member_id
+        : (('memberId' in data && data.memberId is string && data.memberId.size() > 0) ? data.memberId : null);
+    }
+
+    function protectedTimeFamilyValid(data, familyId) {
+      return (!('family_id' in data) || data.family_id == familyId) &&
+             (!('familyId' in data) || data.familyId == familyId);
+    }
+
+    function isProtectedTimeOwner(familyId, data) {
+      return protectedTimeConsistentOwner(data) &&
+             protectedTimeMemberId(data) != null &&
+             protectedTimeMemberId(data) == callerMemberId(familyId);
+    }
+
+    function protectedTimeImmutableFieldsUnchanged() {
+      return (!('id' in resource.data) || request.resource.data.id == resource.data.id) &&
+             (!('family_id' in resource.data) || request.resource.data.family_id == resource.data.family_id) &&
+             (!('familyId' in resource.data) || request.resource.data.familyId == resource.data.familyId) &&
+             (!('member_id' in resource.data) || (('member_id' in request.resource.data) && request.resource.data.member_id == resource.data.member_id)) &&
+             (!('memberId' in resource.data) || (('memberId' in request.resource.data) && request.resource.data.memberId == resource.data.memberId)) &&
+             protectedTimeConsistentOwner(request.resource.data) &&
+             protectedTimeMemberId(request.resource.data) == protectedTimeMemberId(resource.data);
+    }
+
     function isAssignmentUnassigned(data) {
       return assignmentMemberId(data) == null ||
              ('is_unassigned' in data && data.is_unassigned == true) ||
@@ -553,7 +584,22 @@ service cloud.firestore {
 
       match /protectedTimes/{timeId} {
         allow read: if isMemberOfFamily(familyId);
-        allow write: if isAdminOfFamily(familyId);
+        allow create: if isMemberOfFamily(familyId) &&
+          protectedTimeFamilyValid(request.resource.data, familyId) &&
+          protectedTimeConsistentOwner(request.resource.data) && (
+            membershipDoc(familyId).data.role == 'ADMIN' ||
+            isProtectedTimeOwner(familyId, request.resource.data)
+          );
+        allow update: if isMemberOfFamily(familyId) &&
+          protectedTimeFamilyValid(request.resource.data, familyId) &&
+          protectedTimeImmutableFieldsUnchanged() && (
+            membershipDoc(familyId).data.role == 'ADMIN' ||
+            isProtectedTimeOwner(familyId, resource.data)
+          );
+        allow delete: if isMemberOfFamily(familyId) && (
+          membershipDoc(familyId).data.role == 'ADMIN' ||
+          isProtectedTimeOwner(familyId, resource.data)
+        );
       }
 
       match /availabilities/{availId} {

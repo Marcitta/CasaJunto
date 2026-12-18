@@ -909,8 +909,8 @@ export async function runPrePilotProductionRulesParityG1Tests(options?: {
             'Hard delete em pushDevices'
           );
 
-          // 2. house, rooms, skills, protectedTimes, householdHelp, chaosState
-          for (const sub of ['house', 'rooms', 'skills', 'protectedTimes', 'householdHelp', 'chaosState']) {
+          // 2. house, rooms, skills, householdHelp, chaosState (ADMIN-only write; MEMBER read-only)
+          for (const sub of ['house', 'rooms', 'skills', 'householdHelp', 'chaosState']) {
             await setDoc(doc(adm.db, 'families', famId, sub, 'item1'), { familyId: famId, label: sub });
             const r = await getDoc(doc(memPart.db, 'families', famId, sub, 'item1'));
             if (!r.exists()) throw new Error(`MEMBER deveria poder ler ${sub}`);
@@ -919,6 +919,74 @@ export async function runPrePilotProductionRulesParityG1Tests(options?: {
               `MEMBER escrever em ${sub}`
             );
           }
+
+          // 2b. protectedTimes: ADMIN gerencia da família; MEMBER gerencia exclusivamente os próprios
+          const famOther = await spawnClient('g114-other-fam');
+          const otherFamId = `fam_g114_other_${Date.now()}`;
+          await adminDb.collection('families').doc(otherFamId).set({ id: otherFamId, ownerUserId: famOther.uid });
+          await adminDb.collection('familyMemberships').doc(`${otherFamId}_${famOther.uid}`).set({
+            familyId: otherFamId, userId: famOther.uid, memberId: 'mbr_ext', role: 'ADMIN', status: 'ACTIVE'
+          });
+
+          await setDoc(doc(adm.db, 'families', famId, 'protectedTimes', 'pt_adm_1'), {
+            id: 'pt_adm_1',
+            family_id: famId,
+            member_id: 'mbr_other',
+            label: 'Trabalho',
+            active: true
+          });
+          await setDoc(doc(memPart.db, 'families', famId, 'protectedTimes', 'pt_own_1'), {
+            id: 'pt_own_1',
+            family_id: famId,
+            member_id: 'mbr_part',
+            label: 'Curso',
+            active: true
+          });
+          await updateDoc(doc(memPart.db, 'families', famId, 'protectedTimes', 'pt_own_1'), {
+            active: false,
+            label: 'Curso Noturno'
+          });
+          await expectDenied(
+            () => updateDoc(doc(memPart.db, 'families', famId, 'protectedTimes', 'pt_own_1'), { member_id: 'mbr_other' }),
+            'MEMBER alterar propriedade member_id em protectedTimes'
+          );
+          await expectDenied(
+            () => updateDoc(doc(memPart.db, 'families', famId, 'protectedTimes', 'pt_own_1'), { family_id: otherFamId }),
+            'MEMBER alterar family_id em protectedTimes'
+          );
+          await expectDenied(
+            () => setDoc(doc(memPart.db, 'families', famId, 'protectedTimes', 'pt_hack'), {
+              id: 'pt_hack',
+              family_id: famId,
+              member_id: 'mbr_other',
+              label: 'Indevido'
+            }),
+            'MEMBER criar protectedTimes para outro membro'
+          );
+          await expectDenied(
+            () => updateDoc(doc(memPart.db, 'families', famId, 'protectedTimes', 'pt_adm_1'), { active: false }),
+            'MEMBER editar protectedTimes de outro membro'
+          );
+          await expectDenied(
+            () => deleteDoc(doc(memPart.db, 'families', famId, 'protectedTimes', 'pt_adm_1')),
+            'MEMBER excluir protectedTimes de outro membro'
+          );
+          await expectDenied(
+            () => getDoc(doc(famOther.db, 'families', famId, 'protectedTimes', 'pt_own_1')),
+            'Usuário de outra família ler protectedTimes'
+          );
+          await expectDenied(
+            () => setDoc(doc(famOther.db, 'families', famId, 'protectedTimes', 'pt_cross'), {
+              id: 'pt_cross',
+              family_id: famId,
+              member_id: 'mbr_ext',
+              label: 'Cross'
+            }),
+            'Usuário de outra família escrever protectedTimes'
+          );
+          await deleteDoc(doc(memPart.db, 'families', famId, 'protectedTimes', 'pt_own_1'));
+          await updateDoc(doc(adm.db, 'families', famId, 'protectedTimes', 'pt_adm_1'), { active: false });
+          await deleteDoc(doc(adm.db, 'families', famId, 'protectedTimes', 'pt_adm_1'));
 
           // 3. preferences, availabilities, calendarEvents
           for (const sub of ['preferences', 'availabilities', 'calendarEvents']) {
@@ -997,10 +1065,13 @@ export async function runPrePilotProductionRulesParityG1Tests(options?: {
           'function isAdminOfFamily(familyId)',
           'function isBootstrapOwnerMember(familyId)',
           'function isRoutinesSuspended(familyId)',
+          'function isProtectedTimeOwner(familyId, data)',
+          'function protectedTimeImmutableFieldsUnchanged()',
           'match /routineIndex/{indexKey}',
           'match /routineIndexConflicts/{indexKey}',
           'match /operationLedgers/{operationId}',
           'match /routineReleaseAudits/{auditId}',
+          'match /protectedTimes/{timeId}',
           'allow create, update, delete: if false;',
           "membershipDoc(familyId).data.status == 'ACTIVE'",
           "!('consistencyVersion' in request.resource.data)"

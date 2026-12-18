@@ -566,39 +566,47 @@ export function runTodayMobileHardeningTestSuite(): TestResult[] {
     });
   }
 
-  // MC14: Reagendar touch area
+  // MC14: Reagendar touch area (exclusivo ADMIN; oculto para MEMBER)
   {
     const task = makeTask('t-reag', 'Tarefa para Reagendar', TODAY, 'PENDING', 'mem-member-lucas');
-    const appCtx = createMockAppContext({
+    const adminCtx = createMockAppContext({
+      currentMember: adminMarina,
+      tasks: [task],
+      selectedDate: TODAY
+    });
+    const adminHtml = renderTodayViewWithProviders(adminCtx, undefined, { initialFilter: 'all' });
+
+    const memberCtx = createMockAppContext({
       currentMember: memberLucas,
       tasks: [task],
       selectedDate: TODAY
     });
-    const html = renderTodayViewWithProviders(appCtx, undefined, { initialFilter: 'mine' });
+    const memberHtml = renderTodayViewWithProviders(memberCtx, undefined, { initialFilter: 'mine' });
 
-    const hasRescheduleBtn = html.includes('id="reschedule-btn-t-reag"');
-    const hasMinHeight = html.includes('min-h-[44px]');
-    const passed = hasRescheduleBtn && hasMinHeight;
+    const hasRescheduleBtnAdmin = adminHtml.includes('id="reschedule-btn-t-reag"');
+    const hasMinHeight = adminHtml.includes('min-h-[44px]');
+    const hiddenForMember = !memberHtml.includes('id="reschedule-btn-t-reag"');
+    const passed = hasRescheduleBtnAdmin && hasMinHeight && hiddenForMember;
 
     results.push({
       id: 'MC14',
       name: 'Reagendar touch area',
       passed,
-      expected: 'Botão de reagendar possui id e touch target mínimo de min-h-[44px]',
-      actual: passed ? 'Touch target min-h-[44px] e id presentes' : 'Falha no alvo de toque de reagendar'
+      expected: 'Botão de reagendar visível com min-h-[44px] para ADMIN e oculto para MEMBER',
+      actual: passed ? 'Touch target min-h-[44px] para ADMIN e oculto para MEMBER' : 'Falha na visibilidade/alvo de toque de reagendar'
     });
   }
 
   // MC15: internal action does not open inspect modal
   {
-    // Verificação estática da presença de stopPropagation nas ações internas
+    // Verificação estática da presença de stopPropagation nas ações internas (ADMIN visualiza completar e reagendar)
     const task = makeTask('t-prop', 'Tarefa Propagação', TODAY, 'PENDING', 'mem-member-lucas');
     const appCtx = createMockAppContext({
-      currentMember: memberLucas,
+      currentMember: adminMarina,
       tasks: [task],
       selectedDate: TODAY
     });
-    const html = renderTodayViewWithProviders(appCtx, undefined, { initialFilter: 'mine' });
+    const html = renderTodayViewWithProviders(appCtx, undefined, { initialFilter: 'all' });
 
     // Todos os botões internos de ação existem e têm identificadores distintos do card
     const hasCard = html.includes('id="today-task-t-prop"');

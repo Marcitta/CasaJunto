@@ -425,19 +425,23 @@ export const ChaosSetupView: React.FC<ChaosSetupViewProps> = ({
       stage = 'updateTask_and_saveAssignments';
       if (updateTask && allAssigned.length > 0) {
         allAssigned.forEach(asg => {
-          updateTask(asg.id, {
-            assignedMemberId: asg.is_unassigned ? '' : asg.member_id,
-            assigneeId: asg.is_unassigned ? '' : asg.member_id,
-            isUnassigned: asg.is_unassigned,
-            unassignedReason: asg.unassigned_reason,
-            assignedReason: asg.assigned_reason,
-            factors: asg.factors,
-            status: (asg.status === 'COMPLETED' || asg.status === 'DONE') ? 'DONE' : ((asg.status as string) === 'CANCELLED' ? 'CANCELLED' : 'PENDING'),
-            chaos_session_id: draft.id,
-            chaosSessionId: draft.id,
-            chaos_strategy: asg.chaos_strategy,
-            chaosStrategy: asg.chaos_strategy
-          } as any);
+          updateTask(
+            asg.id,
+            {
+              assignedMemberId: asg.is_unassigned ? '' : asg.member_id,
+              assigneeId: asg.is_unassigned ? '' : asg.member_id,
+              isUnassigned: asg.is_unassigned,
+              unassignedReason: asg.unassigned_reason,
+              assignedReason: asg.assigned_reason,
+              factors: asg.factors,
+              status: (asg.status === 'COMPLETED' || asg.status === 'DONE') ? 'DONE' : ((asg.status as string) === 'CANCELLED' ? 'CANCELLED' : 'PENDING'),
+              chaos_session_id: draft.id,
+              chaosSessionId: draft.id,
+              chaos_strategy: asg.chaos_strategy,
+              chaosStrategy: asg.chaos_strategy
+            } as any,
+            { localOnly: true }
+          );
         });
       }
 

@@ -45,7 +45,8 @@ export type EphemeralReminderStatus =
   | 'SKIPPED_EXTERNAL_SUPPORT'
   | 'SKIPPED_UNASSIGNED'
   | 'SKIPPED_ALREADY_COMPLETED'
-  | 'SKIPPED_OUT_OF_WINDOW';
+  | 'SKIPPED_OUT_OF_WINDOW'
+  | 'SKIPPED_PROTECTED_TIME';
 
 export type ReminderStatus = PersistedReminderStatus | EphemeralReminderStatus;
 
@@ -279,6 +280,114 @@ export class TaskReminderService {
   }
 
   /**
+   * Converte string 'HH:MM' em minutos desde meia-noite (0..1440).
+   */
+  public static parseTimeToMinutes(timeStr?: string): number | null {
+    if (!timeStr || typeof timeStr !== 'string') return null;
+    const parts = timeStr.trim().split(':');
+    if (parts.length < 2) return null;
+    const hours = Number(parts[0]);
+    const minutes = Number(parts[1]);
+    if (!Number.isInteger(hours) || !Number.isInteger(minutes)) return null;
+    if (hours === 24 && minutes === 0) return 1440;
+    if (hours < 0 || hours > 23 || minutes < 0 || minutes > 59) return null;
+    return hours * 60 + minutes;
+  }
+
+  /**
+   * Extrai dia da semana (0=Dom..6=Sáb) e minuto do dia (0..1439) de um instante UTC
+   * no timezone IANA da família.
+   */
+  public static getLocalWeekdayAndMinutes(
+    date: Date,
+    timeZone = DEFAULT_FAMILY_TIMEZONE
+  ): { weekday: number; minutes: number } {
+    const formatter = new Intl.DateTimeFormat('en-US', {
+      timeZone: timeZone || DEFAULT_FAMILY_TIMEZONE,
+      weekday: 'short',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false
+    });
+    const parts = formatter.formatToParts(date);
+    let weekdayStr = '';
+    let hour = 0;
+    let minute = 0;
+
+    for (const part of parts) {
+      if (part.type === 'weekday') weekdayStr = part.value;
+      else if (part.type === 'hour') hour = Number(part.value);
+      else if (part.type === 'minute') minute = Number(part.value);
+    }
+
+    const weekdayMap: Record<string, number> = {
+      Sun: 0,
+      Mon: 1,
+      Tue: 2,
+      Wed: 3,
+      Thu: 4,
+      Fri: 5,
+      Sat: 6
+    };
+    const weekday = weekdayMap[weekdayStr];
+    if (weekday === undefined || Number.isNaN(hour) || Number.isNaN(minute)) {
+      throw new Error(`Falha ao extrair dia/hora local no timezone ${timeZone}`);
+    }
+    const normalizedHour = hour === 24 ? 0 : hour;
+    return {
+      weekday,
+      minutes: normalizedHour * 60 + minute
+    };
+  }
+
+  /**
+   * Verifica se um instante UTC recai em algum horário protegido ativo do membro,
+   * respeitando timezone da família, dias da semana, limites [start, end) e virada da meia-noite.
+   */
+  public static isInstantInProtectedTimeWindow(
+    instant: Date,
+    protectedTimes: any[],
+    timeZone = DEFAULT_FAMILY_TIMEZONE
+  ): boolean {
+    if (!Array.isArray(protectedTimes) || protectedTimes.length === 0) {
+      return false;
+    }
+
+    const { weekday, minutes } = this.getLocalWeekdayAndMinutes(instant, timeZone);
+    const prevWeekday = (weekday + 6) % 7;
+
+    for (const pt of protectedTimes) {
+      if (!pt || pt.active === false) continue;
+
+      const rawDays = pt.day_of_week ?? pt.days_of_week;
+      if (!Array.isArray(rawDays) || rawDays.length === 0) continue;
+      const validDays = rawDays
+        .map((d: any) => Number(d))
+        .filter((d: number) => Number.isInteger(d) && d >= 0 && d <= 6);
+      if (validDays.length === 0) continue;
+
+      const startMinutes = this.parseTimeToMinutes(pt.start_time ?? pt.startTime);
+      const endMinutes = this.parseTimeToMinutes(pt.end_time ?? pt.endTime);
+      if (startMinutes === null || endMinutes === null || startMinutes === endMinutes) continue;
+
+      if (startMinutes < endMinutes) {
+        if (validDays.includes(weekday) && minutes >= startMinutes && minutes < endMinutes) {
+          return true;
+        }
+      } else {
+        // Intervalo cruzando meia-noite (ex.: 22:00 - 07:00)
+        const inEveningPart = validDays.includes(weekday) && minutes >= startMinutes;
+        const inMorningCarryover = validDays.includes(prevWeekday) && minutes < endMinutes;
+        if (inEveningPart || inMorningCarryover) {
+          return true;
+        }
+      }
+    }
+
+    return false;
+  }
+
+  /**
    * Executa a rotina completa de resolução e despacho de lembretes para todas as famílias ativas.
    */
   public static async processAllTaskReminders(
@@ -405,6 +514,11 @@ export class TaskReminderService {
     if (docsById.size === 0) {
       return result;
     }
+
+    // Cache preguiçoso por família: consulta protectedTimes no máximo 1x e apenas se houver candidato elegível
+    let protectedTimesLoaded = false;
+    let protectedTimesLoadFailed = false;
+    const protectedTimesByMember = new Map<string, any[]>();
 
     for (const asgDoc of docsById.values()) {
       result.candidatesEvaluated++;
@@ -591,6 +705,73 @@ export class TaskReminderService {
             assignmentId,
             status: 'SKIPPED_EXTERNAL_SUPPORT',
             reason: 'FLEXIBLE atribuído a não-membro'
+          });
+          continue;
+        }
+      }
+
+      // Regra G: Carregamento preguiçoso de protectedTimes (máx 1 consulta por família quando há candidato elegível)
+      if (!protectedTimesLoaded) {
+        protectedTimesLoaded = true;
+        try {
+          const ptSnap = await firestoreDb
+            .collection('families')
+            .doc(familyId)
+            .collection('protectedTimes')
+            .get();
+
+          const ptDocs = ptSnap?.docs || [];
+          for (const ptDoc of ptDocs) {
+            const ptData = typeof ptDoc.data === 'function' ? (ptDoc.data() || {}) : {};
+            const ptFamilyId = ptData.family_id || ptData.familyId || familyId;
+            if (ptFamilyId !== familyId) continue;
+            if (ptData.active === false) continue;
+
+            const ptMemberId = ptData.member_id || ptData.memberId;
+            if (!ptMemberId || typeof ptMemberId !== 'string') continue;
+
+            const existing = protectedTimesByMember.get(ptMemberId) || [];
+            existing.push(ptData);
+            protectedTimesByMember.set(ptMemberId, existing);
+          }
+        } catch {
+          protectedTimesLoadFailed = true;
+          console.warn('[TaskReminder] Falha ao consultar horários protegidos; lembretes bloqueados preventivamente para a família.');
+        }
+      }
+
+      if (protectedTimesLoadFailed) {
+        result.remindersSkipped++;
+        result.details.push({
+          idempotencyKey: this.buildIdempotencyKey(familyId, assignmentId),
+          familyId,
+          assignmentId,
+          status: 'SKIPPED_PROTECTED_TIME',
+          reason: 'Falha ao validar horários protegidos (bloqueio preventivo)'
+        });
+        continue;
+      }
+
+      const memberProtectedTimes = protectedTimesByMember.get(memberId) || [];
+      if (memberProtectedTimes.length > 0) {
+        let isProtectedConflict = false;
+        try {
+          const triggerInProtected = this.isInstantInProtectedTimeWindow(now, memberProtectedTimes, familyTz);
+          const scheduledInProtected = this.isInstantInProtectedTimeWindow(scheduledAt, memberProtectedTimes, familyTz);
+          isProtectedConflict = triggerInProtected || scheduledInProtected;
+        } catch {
+          // Falha ao avaliar timezone/horário protegido falha fechado sem disparar lembrete indevido
+          isProtectedConflict = true;
+        }
+
+        if (isProtectedConflict) {
+          result.remindersSkipped++;
+          result.details.push({
+            idempotencyKey: this.buildIdempotencyKey(familyId, assignmentId),
+            familyId,
+            assignmentId,
+            status: 'SKIPPED_PROTECTED_TIME',
+            reason: 'Conflito com horário protegido do membro'
           });
           continue;
         }

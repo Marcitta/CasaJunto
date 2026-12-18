@@ -11,6 +11,7 @@ import { runMembershipAuditToolTests } from './membershipAuditTool.test';
 import { runRoutineConsistencyCallablesTests } from './routineConsistencyCallables.test';
 import { runPrePilotRemoteAuditG3ATests } from './prePilotRemoteAuditG3A.test';
 import { runPrePilotOperationalAuditG3B1ATests } from './prePilotOperationalAuditG3B1A.test';
+import { runTaskReminderProtectedTimesTests } from './taskReminderProtectedTimes.test';
 
 async function main() {
   console.log('--- EXECUTANDO TESTES ISOLADOS DE CLOUD FUNCTIONS (1B.1, 1B.1-HF1, 1B.2, 1B.2-HF1, 1C-HF3, AUDIT-G1, G2-CALLABLES, G3A, G3B1A) ---');
@@ -27,7 +28,8 @@ async function main() {
     { name: 'AUDIT-G1', fn: runMembershipAuditToolTests },
     { name: 'G2-CALLABLES', fn: runRoutineConsistencyCallablesTests },
     { name: 'PRE-PILOT-G3A', fn: runPrePilotRemoteAuditG3ATests },
-    { name: 'PRE-PILOT-G3B1A', fn: runPrePilotOperationalAuditG3B1ATests }
+    { name: 'PRE-PILOT-G3B1A', fn: runPrePilotOperationalAuditG3B1ATests },
+    { name: 'TASK-REMINDER-PROTECTED-TIMES', fn: runTaskReminderProtectedTimesTests }
   ];
 
   for (const suite of suites) {

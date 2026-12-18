@@ -90,6 +90,8 @@ import { runPrePilotProductionRulesParityG1Tests } from './prePilotProductionRul
 import { runPrePilotAuthenticatedFunctionsG2Tests } from './prePilotAuthenticatedFunctionsG2.test';
 import { runPrePilotConcurrencyRevocationG2Hf1Tests } from './prePilotConcurrencyRevocationG2Hf1.test';
 import { runPrePilotRemoteAuditG3AEmulatorTests } from './prePilotRemoteAuditG3A.test';
+import { runMvpPilotAdjustmentsTests } from './mvpPilotAdjustments.test';
+import { runTaskReminderProtectedTimesTests } from '../../functions/src/tests/taskReminderProtectedTimes.test';
 
 console.log('================================================================');
 console.log('CASA JUNTO — SUÍTE INTEGRADA COMPLETA DE REGRESSÃO');
@@ -1406,6 +1408,34 @@ for (const s of g3aSuite.scenarios) {
     totalTests++;
     totalFailed++;
     console.log(`[✗ FAIL] ${s.id}: ${s.name} - ${s.details || ''}`);
+  }
+}
+
+// 93. CASA JUNTO — MVP AJUSTES FINAIS PARA O PILOTO RUA JURITI (9 TESTES: MVP-01..MVP-09)
+console.log('\n--- GRUPO 93: MVP AJUSTES FINAIS PARA O PILOTO (9 TESTES: MVP-01..MVP-09) ---');
+const mvpPilotResults = await runMvpPilotAdjustmentsTests();
+for (const r of mvpPilotResults) {
+  totalTests++;
+  if (r.passed) {
+    totalPassed++;
+    console.log(`[✓ PASS] MVP Pilot ${r.id}: ${r.name}`);
+  } else {
+    totalFailed++;
+    console.log(`[✗ FAIL] MVP Pilot ${r.id}: ${r.name} - ${r.details || ''}`);
+  }
+}
+
+// 94. CASA JUNTO — TASK REMINDER x HORÁRIOS PROTEGIDOS (10 TESTES: PT-REM-01..PT-REM-10)
+console.log('\n--- GRUPO 94: TASK REMINDER SERVICE x HORÁRIOS PROTEGIDOS (10 TESTES: PT-REM-01..PT-REM-10) ---');
+const ptRemResults = await runTaskReminderProtectedTimesTests();
+for (const r of ptRemResults.results) {
+  totalTests++;
+  if (r.passed) {
+    totalPassed++;
+    console.log(`[✓ PASS] ${r.testName}`);
+  } else {
+    totalFailed++;
+    console.log(`[✗ FAIL] ${r.testName} - ${r.message || ''}`);
   }
 }
 

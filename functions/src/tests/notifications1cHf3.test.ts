@@ -197,6 +197,11 @@ export async function runNotifications1cHf3Tests(): Promise<{
                     })
                   };
                 }
+                if (subCol === 'protectedTimes') {
+                  return {
+                    get: async () => ({ size: 0, docs: [] })
+                  };
+                }
                 throw new Error(`Unexpected subcol ${subCol}`);
               }
             })

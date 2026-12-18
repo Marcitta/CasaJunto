@@ -3,9 +3,10 @@ import { ShieldCheck, CheckCircle2, AlertCircle } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 
 export const ValidationCenterDashboard: React.FC = () => {
-  const { isDevSimulatorOpen, closeDevSimulator } = useApp();
+  const { isDevSimulatorOpen, closeDevSimulator, currentMember, isDemoMode } = useApp();
+  const isAdmin = isDemoMode || currentMember?.role === 'ADMIN';
 
-  if (!isDevSimulatorOpen) return null;
+  if (!isDevSimulatorOpen || !isAdmin) return null;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-xs p-4">

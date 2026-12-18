@@ -17,10 +17,11 @@ import {
 } from 'lucide-react';
 
 export const DistributionTestDashboard: React.FC = () => {
-  const { isDevSimulatorOpen, closeDevSimulator } = useApp();
+  const { isDevSimulatorOpen, closeDevSimulator, currentMember, isDemoMode } = useApp();
   const [testResults, setTestResults] = useState<TestScenarioResult[]>(() => runAllDistributionTests());
   const [selectedScenarioIndex, setSelectedScenarioIndex] = useState<number>(0);
   const [isRerunning, setIsRerunning] = useState<boolean>(false);
+  const isAdmin = isDemoMode || currentMember?.role === 'ADMIN';
 
   const activeScenario = testResults[selectedScenarioIndex] || testResults[0];
 
@@ -40,7 +41,7 @@ export const DistributionTestDashboard: React.FC = () => {
     return testResults.reduce((acc, s) => acc + s.passedChecks.filter(c => c.passed).length, 0);
   }, [testResults]);
 
-  if (!isDevSimulatorOpen) return null;
+  if (!isDevSimulatorOpen || !isAdmin) return null;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6 bg-slate-950/75 backdrop-blur-md animate-fadeIn">

@@ -1,5 +1,5 @@
 import {
-  User,
+  Member,
   TaskMaster,
   FamilyTask,
   MemberSkill,
@@ -20,7 +20,7 @@ export interface TestScenarioResult {
   scenarioId: string;
   scenarioTitle: string;
   scenarioDescription: string;
-  residents: User[];
+  residents: Member[];
   tasksScheduled: FamilyTask[];
   householdHelp?: HouseholdHelp;
   assignments: TaskAssignment[];
@@ -53,7 +53,7 @@ export function runAllDistributionTests(): TestScenarioResult[] {
   // CENÁRIO A: Família com dois adultos
   // ==========================================
   {
-    const users: User[] = [
+    const users: Member[] = [
       {
         id: 'user-marcos',
         name: 'Marcos',
@@ -152,7 +152,7 @@ export function runAllDistributionTests(): TestScenarioResult[] {
   // CENÁRIO B: Dois adultos + Adolescente (14 anos)
   // ==========================================
   {
-    const users: User[] = [
+    const users: Member[] = [
       { id: 'usr-pai', name: 'Roberto', email: 'r@test.com', avatar: 'R', role: 'ADMIN', family_id: 'fam-b', birth_date: '1980-01-01', age: 44, autonomy_level: 4, active: true, color: '#A5D8FF' },
       { id: 'usr-mae', name: 'Clara', email: 'c@test.com', avatar: 'C', role: 'MEMBER', family_id: 'fam-b', birth_date: '1982-01-01', age: 42, autonomy_level: 4, active: true, color: '#86c99c' },
       { id: 'usr-filho', name: 'Lucas (14a)', email: 'l@test.com', avatar: 'L', role: 'MEMBER', family_id: 'fam-b', birth_date: '2012-01-01', age: 14, autonomy_level: 3, active: true, color: '#F2C94C' }
@@ -229,7 +229,7 @@ export function runAllDistributionTests(): TestScenarioResult[] {
   // CENÁRIO C: Dois adultos + Adolescente + Jovem Adulto
   // ==========================================
   {
-    const users: User[] = [
+    const users: Member[] = [
       { id: 'u1', name: 'Eduardo', email: 'e@test.com', avatar: 'E', role: 'ADMIN', family_id: 'fam-c', birth_date: '1978-01-01', age: 46, autonomy_level: 4, active: true, color: '#A5D8FF' },
       { id: 'u2', name: 'Luciana', email: 'l@test.com', avatar: 'L', role: 'MEMBER', family_id: 'fam-c', birth_date: '1980-01-01', age: 44, autonomy_level: 4, active: true, color: '#86c99c' },
       { id: 'u3', name: 'Ana (19a)', email: 'a@test.com', avatar: 'A', role: 'MEMBER', family_id: 'fam-c', birth_date: '2007-01-01', age: 19, autonomy_level: 4, active: true, color: '#A5D8FF' },
@@ -296,7 +296,7 @@ export function runAllDistributionTests(): TestScenarioResult[] {
   // CENÁRIO D: Família com ajuda doméstica semanal
   // ==========================================
   {
-    const users: User[] = [
+    const users: Member[] = [
       { id: 'usr-d1', name: 'Paula', email: 'p@test.com', avatar: 'P', role: 'ADMIN', family_id: 'fam-d', birth_date: '1984-01-01', age: 40, autonomy_level: 4, active: true, color: '#A5D8FF' },
       { id: 'usr-d2', name: 'Renato', email: 'r@test.com', avatar: 'R', role: 'MEMBER', family_id: 'fam-d', birth_date: '1982-01-01', age: 42, autonomy_level: 4, active: true, color: '#86c99c' }
     ];
@@ -373,7 +373,7 @@ export function runAllDistributionTests(): TestScenarioResult[] {
   // CENÁRIO E: Morador com agenda muito ocupada
   // ==========================================
   {
-    const users: User[] = [
+    const users: Member[] = [
       { id: 'usr-busy', name: 'João (Ocupado)', email: 'j@test.com', avatar: 'J', role: 'MEMBER', family_id: 'fam-e', birth_date: '2008-01-01', age: 16, autonomy_level: 3, active: true, color: '#A5D8FF', max_daily_minutes: 20 },
       { id: 'usr-free', name: 'Sílvia (Livre)', email: 's@test.com', avatar: 'S', role: 'ADMIN', family_id: 'fam-e', birth_date: '1984-01-01', age: 40, autonomy_level: 4, active: true, color: '#86c99c', max_daily_minutes: 60 }
     ];
@@ -447,7 +447,7 @@ export function runAllDistributionTests(): TestScenarioResult[] {
   // CENÁRIO F: Morador com baixa autonomia
   // ==========================================
   {
-    const users: User[] = [
+    const users: Member[] = [
       { id: 'usr-adult', name: 'Fernanda (Mentora)', email: 'f@test.com', avatar: 'F', role: 'ADMIN', family_id: 'fam-f', birth_date: '1985-01-01', age: 39, autonomy_level: 4, active: true, color: '#A5D8FF' },
       { id: 'usr-kid', name: 'Pedro (10a - Iniciante)', email: 'p@test.com', avatar: 'P', role: 'MEMBER', family_id: 'fam-f', birth_date: '2016-01-01', age: 10, autonomy_level: 1, active: true, color: '#F2C94C' }
     ];

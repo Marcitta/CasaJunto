@@ -64,6 +64,16 @@ import { RoutineTransactionalService } from '../application/services/RoutineTran
 import { FirestoreTransactionalAdapter } from '../infrastructure/firebase/FirestoreTransactionalAdapter';
 import { InMemoryTransactionalStore } from '../domain/routine/inMemoryTransactionalStore';
 import { generateBatchOperationId, buildRoutineIndexKey } from '../domain/routine/multiRoomBatchContracts';
+import { ForegroundMessagingService } from '../services/foregroundMessagingService';
+import {
+  AppFeedbackMessage,
+  formatPersistenceErrorMessage,
+  reconcileUpdateTaskRollback,
+  reconcileDeleteTaskRollback,
+  reconcileAddProtectedTimeRollback,
+  reconcileUpdateProtectedTimeRollback,
+  reconcileDeleteProtectedTimeRollback
+} from '../services/persistenceReconciliation';
 
 export interface TaskCompletionResult {
   success: boolean;
@@ -126,8 +136,11 @@ export interface AppContextType {
     dayOfMonth?: number;
     durationMinutes?: number;
   }) => Promise<void> | void;
-  updateTask: (taskId: string, updates: Partial<Task>) => void;
-  deleteTask: (taskId: string) => void;
+  updateTask: (taskId: string, updates: Partial<Task>, options?: { localOnly?: boolean }) => Promise<boolean> | void;
+  deleteTask: (taskId: string) => Promise<boolean> | void;
+  appFeedback?: AppFeedbackMessage | null;
+  showAppFeedback?: (feedback: Omit<AppFeedbackMessage, 'id'>) => void;
+  clearAppFeedback?: () => void;
   addMember: (member: Partial<Member>) => void;
   updateMemberRole: (memberId: string, role: UserRole) => void;
   removeMember: (memberId: string) => void;
@@ -483,6 +496,67 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [domesticSupports, setDomesticSupports] = useState<DomesticSupport[]>([]);
   const [isDomesticSupportLoading, setIsDomesticSupportLoading] = useState<boolean>(false);
   const [domesticSupportError, setDomesticSupportError] = useState<string | null>(null);
+  const [appFeedback, setAppFeedback] = useState<AppFeedbackMessage | null>(null);
+
+  const tasksRef = useRef<Task[]>(tasks);
+  tasksRef.current = tasks;
+  const protectedTimesRef = useRef<ProtectedTime[]>(protectedTimes);
+  protectedTimesRef.current = protectedTimes;
+  const roomsRef = useRef<Room[]>(rooms);
+  roomsRef.current = rooms;
+  const familyTasksRef = useRef<FamilyTask[]>(familyTasks);
+  familyTasksRef.current = familyTasks;
+  const feedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const clearAppFeedback = useCallback(() => {
+    if (feedbackTimerRef.current) {
+      clearTimeout(feedbackTimerRef.current);
+      feedbackTimerRef.current = null;
+    }
+    setAppFeedback(null);
+  }, []);
+
+  const showAppFeedback = useCallback((feedback: Omit<AppFeedbackMessage, 'id'>) => {
+    if (feedbackTimerRef.current) {
+      clearTimeout(feedbackTimerRef.current);
+      feedbackTimerRef.current = null;
+    }
+    const id = `fb-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    setAppFeedback({ id, ...feedback });
+    feedbackTimerRef.current = setTimeout(() => {
+      setAppFeedback(prev => (prev?.id === id ? null : prev));
+      feedbackTimerRef.current = null;
+    }, 6500);
+  }, []);
+
+  // NOTIFICATIONS-FG: Listener único de notificações em foreground quando autenticado
+  useEffect(() => {
+    if (isDemoMode || !authUser?.id) {
+      return;
+    }
+    const unsubscribe = ForegroundMessagingService.subscribeForegroundMessages({
+      userId: authUser.id,
+      onMessageAlert: (alert) => {
+        showAppFeedback({
+          type: 'info',
+          title: alert.title,
+          message: alert.body
+        });
+      }
+    });
+    return () => {
+      unsubscribe();
+    };
+  }, [isDemoMode, authUser?.id, showAppFeedback]);
+
+  useEffect(() => {
+    return () => {
+      if (feedbackTimerRef.current) {
+        clearTimeout(feedbackTimerRef.current);
+        feedbackTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const loadActiveChaosSession = async (): Promise<ChaosSession | null> => {
     if (isDemoMode) {
@@ -1328,36 +1402,99 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   };
 
-  const updateTask = (taskId: string, updates: Partial<Task>) => {
+  const fetchAuthoritativeTaskSnapshot = async (famId: string, taskId: string): Promise<Task | undefined> => {
+    try {
+      const snap = await getDoc(doc(db, 'families', famId, 'assignments', taskId));
+      if (!snap.exists()) return undefined;
+      const asg = FirestoreMappers.toTaskAssignment(snap.id, snap.data());
+      const mapped = mapAssignmentsToTasks({
+        assignments: [asg],
+        rooms: roomsRef.current,
+        familyTasks: familyTasksRef.current,
+        allMasterTasks
+      });
+      return mapped[0];
+    } catch {
+      return undefined;
+    }
+  };
+
+  const updateTask = async (
+    taskId: string,
+    updates: Partial<Task>,
+    options?: { localOnly?: boolean }
+  ): Promise<boolean> => {
+    const previousTask = tasksRef.current.find(t => t.id === taskId);
+    const nowIso = new Date().toISOString();
+
     setTasks(prev => prev.map(t => {
       if (t.id === taskId) {
-        return { ...t, ...updates, updatedAt: new Date().toISOString() };
+        return { ...t, ...updates, updatedAt: nowIso };
       }
       return t;
     }));
 
-    if (!isDemoMode && family?.id) {
-      try {
-        const firestorePayload = FirestoreMappers.toTaskAssignmentPersistencePayload({
-          id: taskId,
-          family_id: family.id,
-          ...updates,
-          updatedAt: new Date().toISOString()
-        });
-        updateDoc(doc(db, 'families', family.id, 'assignments', taskId), firestorePayload)
-          .catch(err => console.warn('Could not persist task update to Firestore:', err));
-      } catch (err) {
-        console.warn('Could not serialize task update for Firestore:', err);
+    if (options?.localOnly || isDemoMode || !family?.id) {
+      return true;
+    }
+
+    const famId = family.id;
+    try {
+      const firestorePayload = FirestoreMappers.toTaskAssignmentPersistencePayload({
+        id: taskId,
+        family_id: famId,
+        ...updates,
+        updatedAt: nowIso
+      });
+      await updateDoc(doc(db, 'families', famId, 'assignments', taskId), firestorePayload);
+      return true;
+    } catch (err) {
+      const authoritativeTask = await fetchAuthoritativeTaskSnapshot(famId, taskId);
+      if (activeFamilyIdRef.current === famId) {
+        setTasks(prev => reconcileUpdateTaskRollback(prev, taskId, authoritativeTask ?? previousTask));
       }
+      showAppFeedback({
+        type: 'error',
+        title: 'Não foi possível salvar a tarefa',
+        message: formatPersistenceErrorMessage(
+          err,
+          'Não foi possível salvar a alteração da tarefa. O estado anterior foi restaurado.'
+        )
+      });
+      return false;
     }
   };
 
-  const deleteTask = (taskId: string) => {
+  const deleteTask = async (taskId: string): Promise<boolean> => {
+    const previousIndex = tasksRef.current.findIndex(t => t.id === taskId);
+    const previousTask = previousIndex >= 0 ? tasksRef.current[previousIndex] : undefined;
+
     setTasks(prev => prev.filter(t => t.id !== taskId));
 
-    if (!isDemoMode && family?.id) {
-      deleteDoc(doc(db, 'families', family.id, 'assignments', taskId))
-        .catch(err => console.warn('Could not delete assignment in Firestore:', err));
+    if (isDemoMode || !family?.id) {
+      return true;
+    }
+
+    const famId = family.id;
+    try {
+      await deleteDoc(doc(db, 'families', famId, 'assignments', taskId));
+      return true;
+    } catch (err) {
+      const authoritativeTask = await fetchAuthoritativeTaskSnapshot(famId, taskId);
+      if (activeFamilyIdRef.current === famId) {
+        setTasks(prev =>
+          reconcileDeleteTaskRollback(prev, taskId, authoritativeTask ?? previousTask, previousIndex)
+        );
+      }
+      showAppFeedback({
+        type: 'error',
+        title: 'Não foi possível excluir a tarefa',
+        message: formatPersistenceErrorMessage(
+          err,
+          'Não foi possível excluir a tarefa no servidor. A tarefa foi restaurada.'
+        )
+      });
+      return false;
     }
   };
 
@@ -1770,12 +1907,26 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   };
 
+  const fetchAuthoritativeProtectedTimeSnapshot = async (
+    famId: string,
+    id: string
+  ): Promise<ProtectedTime | undefined> => {
+    try {
+      const snap = await getDoc(doc(db, 'families', famId, 'protectedTimes', id));
+      if (!snap.exists()) return undefined;
+      return FirestoreMappers.toProtectedTime(snap.id, snap.data());
+    } catch {
+      return undefined;
+    }
+  };
+
   const addProtectedTime = async (timeData: Omit<ProtectedTime, 'id' | 'family_id' | 'created_at' | 'updated_at'>) => {
-    const id = isDemoMode ? `pt-demo-${Date.now()}` : doc(collection(db, 'families', family.id, 'protectedTimes')).id;
+    const famId = family?.id;
+    const id = isDemoMode ? `pt-demo-${Date.now()}` : doc(collection(db, 'families', famId, 'protectedTimes')).id;
     const now = new Date().toISOString();
     const newPt: ProtectedTime = {
       id,
-      family_id: family.id,
+      family_id: famId,
       member_id: timeData.member_id,
       type: timeData.type,
       label: timeData.label.trim(),
@@ -1789,38 +1940,103 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     setProtectedTimes(prev => [...prev, newPt]);
 
-    if (!isDemoMode && family?.id) {
-      const docRef = doc(db, 'families', family.id, 'protectedTimes', id);
-      await setDoc(docRef, FirestoreMappers.fromProtectedTime(newPt));
+    if (!isDemoMode && famId) {
+      try {
+        const docRef = doc(db, 'families', famId, 'protectedTimes', id);
+        await setDoc(docRef, FirestoreMappers.fromProtectedTime(newPt));
+      } catch (err) {
+        if (activeFamilyIdRef.current === famId) {
+          setProtectedTimes(prev => reconcileAddProtectedTimeRollback(prev, id));
+        }
+        const friendlyMsg = formatPersistenceErrorMessage(
+          err,
+          'Não foi possível salvar o horário protegido. Tente novamente.'
+        );
+        showAppFeedback({
+          type: 'error',
+          title: 'Erro ao salvar horário protegido',
+          message: friendlyMsg
+        });
+        throw new Error(friendlyMsg);
+      }
     }
   };
 
   const updateProtectedTime = async (id: string, updates: Partial<ProtectedTime>) => {
+    const previousPt = protectedTimesRef.current.find(pt => pt.id === id);
+    const famId = family?.id;
     const now = new Date().toISOString();
+    const safeUpdates: Partial<ProtectedTime> = { ...updates };
+    delete (safeUpdates as any).id;
+    delete (safeUpdates as any).family_id;
+    delete (safeUpdates as any).familyId;
+    delete (safeUpdates as any).member_id;
+    delete (safeUpdates as any).memberId;
+
     setProtectedTimes(prev => prev.map(pt => {
       if (pt.id !== id) return pt;
       return {
         ...pt,
-        ...updates,
+        ...safeUpdates,
         updated_at: now
       };
     }));
 
-    if (!isDemoMode && family?.id) {
-      const docRef = doc(db, 'families', family.id, 'protectedTimes', id);
-      const payload: Record<string, any> = { ...updates, updated_at: now };
-      delete payload.id;
-      delete payload.family_id;
-      await updateDoc(docRef, payload);
+    if (!isDemoMode && famId) {
+      try {
+        const docRef = doc(db, 'families', famId, 'protectedTimes', id);
+        const payload: Record<string, any> = { ...safeUpdates, updated_at: now };
+        await updateDoc(docRef, payload);
+      } catch (err) {
+        const authoritativePt = await fetchAuthoritativeProtectedTimeSnapshot(famId, id);
+        if (activeFamilyIdRef.current === famId) {
+          setProtectedTimes(prev =>
+            reconcileUpdateProtectedTimeRollback(prev, id, authoritativePt ?? previousPt)
+          );
+        }
+        const friendlyMsg = formatPersistenceErrorMessage(
+          err,
+          'Não foi possível atualizar o horário protegido. O estado anterior foi restaurado.'
+        );
+        showAppFeedback({
+          type: 'error',
+          title: 'Erro ao atualizar horário protegido',
+          message: friendlyMsg
+        });
+        throw new Error(friendlyMsg);
+      }
     }
   };
 
   const deleteProtectedTime = async (id: string) => {
+    const previousIndex = protectedTimesRef.current.findIndex(pt => pt.id === id);
+    const previousPt = previousIndex >= 0 ? protectedTimesRef.current[previousIndex] : undefined;
+    const famId = family?.id;
+
     setProtectedTimes(prev => prev.filter(pt => pt.id !== id));
 
-    if (!isDemoMode && family?.id) {
-      const docRef = doc(db, 'families', family.id, 'protectedTimes', id);
-      await deleteDoc(docRef);
+    if (!isDemoMode && famId) {
+      try {
+        const docRef = doc(db, 'families', famId, 'protectedTimes', id);
+        await deleteDoc(docRef);
+      } catch (err) {
+        const authoritativePt = await fetchAuthoritativeProtectedTimeSnapshot(famId, id);
+        if (activeFamilyIdRef.current === famId) {
+          setProtectedTimes(prev =>
+            reconcileDeleteProtectedTimeRollback(prev, id, authoritativePt ?? previousPt, previousIndex)
+          );
+        }
+        const friendlyMsg = formatPersistenceErrorMessage(
+          err,
+          'Não foi possível remover o horário protegido. O registro foi restaurado.'
+        );
+        showAppFeedback({
+          type: 'error',
+          title: 'Erro ao excluir horário protegido',
+          message: friendlyMsg
+        });
+        throw new Error(friendlyMsg);
+      }
     }
   };
 
@@ -2981,7 +3197,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         isOnboarding,
         setIsOnboarding,
         isDevSimulatorOpen,
-        openDevSimulator: () => setIsDevSimulatorOpen(true),
+        openDevSimulator: () => {
+          if (!isDemoMode && currentMember && currentMember.role !== 'ADMIN') {
+            return;
+          }
+          setIsDevSimulatorOpen(true);
+        },
         closeDevSimulator: () => setIsDevSimulatorOpen(false),
         isAuthModalOpen,
         openAuthModal: () => setIsAuthModalOpen(true),
@@ -3030,7 +3251,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         activeTaskForInspect,
         setActiveTaskForInspect,
         activeTaskForReschedule,
-        setActiveTaskForReschedule,
+        setActiveTaskForReschedule: (t: Task | null) => {
+          if (t && !isDemoMode && currentMember && currentMember.role !== 'ADMIN') {
+            return;
+          }
+          setActiveTaskForReschedule(t);
+        },
+        appFeedback,
+        showAppFeedback,
+        clearAppFeedback,
         isBlitzModalOpen,
         setIsBlitzModalOpen,
         isChaosModalOpen,

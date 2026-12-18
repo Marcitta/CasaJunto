@@ -178,6 +178,11 @@ export async function runNotifications1b2Tests(): Promise<{
                     })
                   };
                 }
+                if (subCol === 'protectedTimes') {
+                  return {
+                    get: async () => ({ size: 0, docs: [] })
+                  };
+                }
                 throw new Error(`Unexpected subcollection ${subCol}`);
               }
             })

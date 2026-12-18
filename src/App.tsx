@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { AlertTriangle, Bell, CheckCircle2, X } from 'lucide-react';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { AppProvider, useApp } from './context/AppContext';
 import { Sidebar } from './components/Sidebar';
@@ -57,7 +58,9 @@ const AppContent: React.FC = () => {
     closeCreateFamilyModal,
     openCreateFamilyModal,
     isFamilySelectorOpen,
-    closeFamilySelector
+    closeFamilySelector,
+    appFeedback,
+    clearAppFeedback
   } = useApp();
 
   const [authModalTab, setAuthModalTab] = useState<'login' | 'signup'>('login');
@@ -225,6 +228,46 @@ const AppContent: React.FC = () => {
         isOpen={isJoinFamilyModalOpen}
         onClose={() => setIsJoinFamilyModalOpen(false)}
       />
+
+      {appFeedback && (
+        <div
+          id="app-feedback-toast"
+          role={appFeedback.type === 'error' ? 'alert' : 'status'}
+          className={`fixed top-4 right-4 left-4 sm:left-auto sm:w-96 z-[60] p-3.5 rounded-2xl border shadow-lg flex items-start gap-3 transition ${
+            appFeedback.type === 'error'
+              ? 'bg-state-error-soft border-state-error/30 text-state-error'
+              : appFeedback.type === 'success'
+              ? 'bg-state-success-soft border-state-success/30 text-state-success'
+              : 'bg-surface-card border-brand-primary/30 text-text-primary'
+          }`}
+        >
+          <div className="shrink-0 mt-0.5">
+            {appFeedback.type === 'error' ? (
+              <AlertTriangle className="w-4 h-4" />
+            ) : appFeedback.type === 'success' ? (
+              <CheckCircle2 className="w-4 h-4" />
+            ) : (
+              <Bell className="w-4 h-4 text-brand-primary" />
+            )}
+          </div>
+          <div className="flex-1 min-w-0 text-xs">
+            <p className="font-bold leading-snug">{appFeedback.title}</p>
+            <p className={`mt-0.5 leading-relaxed ${appFeedback.type === 'info' ? 'text-text-secondary' : ''}`}>
+              {appFeedback.message}
+            </p>
+          </div>
+          {clearAppFeedback && (
+            <button
+              type="button"
+              onClick={clearAppFeedback}
+              aria-label="Fechar aviso"
+              className="p-1 rounded-lg opacity-70 hover:opacity-100 cursor-pointer shrink-0"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
+      )}
     </div>
   );
 };

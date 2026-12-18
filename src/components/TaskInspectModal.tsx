@@ -294,11 +294,22 @@ export const TaskInspectModal: React.FC = () => {
         <div className="pt-2 flex items-center justify-between">
           {isAdmin ? (
             <button
-              onClick={() => {
-                deleteTask(activeTaskForInspect.id);
-                setActiveTaskForInspect(null);
+              disabled={isUpdating}
+              onClick={async () => {
+                setAssignError(null);
+                setIsUpdating(true);
+                try {
+                  const result = await deleteTask(activeTaskForInspect.id);
+                  if (result === false) {
+                    setAssignError('Não foi possível excluir a tarefa. O estado anterior foi restaurado.');
+                    return;
+                  }
+                  setActiveTaskForInspect(null);
+                } finally {
+                  setIsUpdating(false);
+                }
               }}
-              className="px-3 py-1.5 rounded-xl text-xs font-semibold text-state-error hover:bg-state-error-soft flex items-center gap-1 cursor-pointer transition"
+              className="px-3 py-1.5 rounded-xl text-xs font-semibold text-state-error hover:bg-state-error-soft flex items-center gap-1 cursor-pointer transition disabled:opacity-50"
             >
               <Trash2 className="w-3.5 h-3.5" />
               <span>Excluir</span>
@@ -318,8 +329,9 @@ export const TaskInspectModal: React.FC = () => {
                 <span>Editar Rotina</span>
               </button>
             )}
-            {!isCompleted && (
+            {isAdmin && !isCompleted && (
               <button
+                id="inspect-modal-reschedule-btn"
                 onClick={() => {
                   const t = activeTaskForInspect;
                   setActiveTaskForInspect(null);

@@ -75,6 +75,8 @@ export const MemberProfileModal: React.FC = () => {
   const [startTime, setStartTime] = useState('07:30');
   const [endTime, setEndTime] = useState('13:00');
   const [commitmentError, setCommitmentError] = useState('');
+  const [scheduleError, setScheduleError] = useState('');
+  const [busyCommitmentId, setBusyCommitmentId] = useState<string | null>(null);
   const [commitmentWarning, setCommitmentWarning] = useState('');
   const [isSavingCommitment, setIsSavingCommitment] = useState(false);
 
@@ -95,6 +97,9 @@ export const MemberProfileModal: React.FC = () => {
       setPhone(activeMemberForProfile.phone || '');
       setSaveStatus('idle');
       setErrorMessage('');
+      setCommitmentError('');
+      setScheduleError('');
+      setBusyCommitmentId(null);
       setIsAddingCommitment(false);
       setEditingCommitmentId(null);
     }
@@ -222,6 +227,12 @@ export const MemberProfileModal: React.FC = () => {
       return;
     }
 
+    if (!canEdit) {
+      setCommitmentError('Você não tem permissão para alterar os horários protegidos deste morador.');
+      return;
+    }
+
+    setScheduleError('');
     setIsSavingCommitment(true);
     try {
       if (editingCommitmentId) {
@@ -257,7 +268,42 @@ export const MemberProfileModal: React.FC = () => {
     }
   };
 
+  const handleToggleCommitmentActive = async (pt: ProtectedTime) => {
+    if (!canEdit) {
+      setScheduleError('Você não tem permissão para alterar este horário protegido.');
+      return;
+    }
+    setScheduleError('');
+    setBusyCommitmentId(pt.id);
+    try {
+      await updateProtectedTime(pt.id, { active: !pt.active });
+    } catch (err: any) {
+      setScheduleError(err?.message || 'Não foi possível atualizar o status do compromisso.');
+    } finally {
+      setBusyCommitmentId(null);
+    }
+  };
+
+  const handleDeleteCommitment = async (id: string) => {
+    if (!canEdit) {
+      setScheduleError('Você não tem permissão para remover este horário protegido.');
+      return;
+    }
+    setScheduleError('');
+    setBusyCommitmentId(id);
+    try {
+      await deleteProtectedTime(id);
+    } catch (err: any) {
+      setScheduleError(err?.message || 'Não foi possível remover o compromisso.');
+    } finally {
+      setBusyCommitmentId(null);
+    }
+  };
+
   const handleStartEditCommitment = (pt: ProtectedTime) => {
+    if (!canEdit) return;
+    setScheduleError('');
+    setCommitmentError('');
     setEditingCommitmentId(pt.id);
     setCommitmentType((pt.type as ProtectedTimeType) || 'school');
     setCommitmentLabel(pt.label);
@@ -567,9 +613,10 @@ export const MemberProfileModal: React.FC = () => {
                     Tarefas automáticas não serão agendadas durante estes horários protegidos.
                   </p>
                 </div>
-                {!isAddingCommitment && (
+                {canEdit && !isAddingCommitment && (
                   <button
                     onClick={() => {
+                      setScheduleError('');
                       setEditingCommitmentId(null);
                       setCommitmentLabel('');
                       setCommitmentWarning('');
@@ -588,8 +635,19 @@ export const MemberProfileModal: React.FC = () => {
                 )}
               </div>
 
+              {scheduleError && (
+                <div
+                  id="schedule-error-banner"
+                  role="alert"
+                  className="p-2.5 rounded-xl bg-state-error-soft border border-state-error/30 text-xs text-state-error flex items-center gap-2 font-medium"
+                >
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                  <span>{scheduleError}</span>
+                </div>
+              )}
+
               {/* Add/Edit Commitment Inline Form */}
-              {isAddingCommitment && (
+              {canEdit && isAddingCommitment && (
                 <form 
                   onSubmit={handleSaveCommitment} 
                   className="p-4 rounded-2xl bg-surface-subtle border border-brand-primary/30 shadow-xs space-y-3"
@@ -820,41 +878,46 @@ export const MemberProfileModal: React.FC = () => {
                         </div>
                       </div>
 
-                      <div className="flex items-center gap-1">
-                        {/* Toggle active button */}
-                        <button
-                          onClick={() => updateProtectedTime(pt.id, { active: !pt.active })}
-                          className={`px-2 py-1 rounded-lg text-[10px] font-bold border transition cursor-pointer ${
-                            pt.active
-                              ? 'border-emerald-200 text-emerald-700 hover:bg-emerald-50'
-                              : 'border-neutral-300 text-neutral-600 hover:bg-neutral-100'
-                          }`}
-                          title={pt.active ? 'Pausar compromisso' : 'Ativar compromisso'}
-                          id={`toggle-active-${pt.id}`}
-                        >
-                          {pt.active ? 'Ativo' : 'Pausado'}
-                        </button>
+                      {canEdit && (
+                        <div className="flex items-center gap-1">
+                          {/* Toggle active button */}
+                          <button
+                            onClick={() => handleToggleCommitmentActive(pt)}
+                            disabled={busyCommitmentId === pt.id}
+                            className={`px-2 py-1 rounded-lg text-[10px] font-bold border transition cursor-pointer disabled:opacity-50 ${
+                              pt.active
+                                ? 'border-emerald-200 text-emerald-700 hover:bg-emerald-50'
+                                : 'border-neutral-300 text-neutral-600 hover:bg-neutral-100'
+                            }`}
+                            title={pt.active ? 'Pausar compromisso' : 'Ativar compromisso'}
+                            id={`toggle-active-${pt.id}`}
+                          >
+                            {pt.active ? 'Ativo' : 'Pausado'}
+                          </button>
 
-                        {/* Edit button */}
-                        <button
-                          onClick={() => handleStartEditCommitment(pt)}
-                          className="w-7 h-7 rounded-lg text-text-muted hover:text-text-primary hover:bg-surface-subtle flex items-center justify-center transition cursor-pointer"
-                          title="Editar compromisso"
-                          id={`edit-commitment-${pt.id}`}
-                        >
-                          <Edit3 className="w-3.5 h-3.5" />
-                        </button>
+                          {/* Edit button */}
+                          <button
+                            onClick={() => handleStartEditCommitment(pt)}
+                            disabled={busyCommitmentId === pt.id}
+                            className="w-7 h-7 rounded-lg text-text-muted hover:text-text-primary hover:bg-surface-subtle flex items-center justify-center transition cursor-pointer disabled:opacity-50"
+                            title="Editar compromisso"
+                            id={`edit-commitment-${pt.id}`}
+                          >
+                            <Edit3 className="w-3.5 h-3.5" />
+                          </button>
 
-                        {/* Delete button */}
-                        <button
-                          onClick={() => deleteProtectedTime(pt.id)}
-                          className="w-7 h-7 rounded-lg text-text-muted hover:text-state-error hover:bg-state-error-soft flex items-center justify-center transition cursor-pointer"
-                          title="Excluir compromisso"
-                          id={`delete-commitment-${pt.id}`}
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
+                          {/* Delete button */}
+                          <button
+                            onClick={() => handleDeleteCommitment(pt.id)}
+                            disabled={busyCommitmentId === pt.id}
+                            className="w-7 h-7 rounded-lg text-text-muted hover:text-state-error hover:bg-state-error-soft flex items-center justify-center transition cursor-pointer disabled:opacity-50"
+                            title="Excluir compromisso"
+                            id={`delete-commitment-${pt.id}`}
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      )}
                     </div>
                   ))
                 )}

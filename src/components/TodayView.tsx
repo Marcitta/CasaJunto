@@ -511,20 +511,22 @@ export const TodayView: React.FC<TodayViewProps> = ({
                       )}
                     </div>
 
-                    <div className="flex items-center gap-1 shrink-0">
-                      <button
-                        id={`reschedule-btn-${task.id}`}
-                        onClick={e => {
-                          e.stopPropagation();
-                          setActiveTaskForReschedule(task);
-                        }}
-                        aria-label={`Reagendar tarefa: ${task.title}`}
-                        className="min-h-[44px] px-2.5 py-1.5 -my-1 rounded-lg text-xs font-semibold text-text-muted hover:text-text-primary hover:bg-surface-subtle transition flex items-center gap-1.5 cursor-pointer"
-                      >
-                        <Calendar className="w-3.5 h-3.5 opacity-70" />
-                        <span>Reagendar</span>
-                      </button>
-                    </div>
+                    {isAdmin && (
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          id={`reschedule-btn-${task.id}`}
+                          onClick={e => {
+                            e.stopPropagation();
+                            setActiveTaskForReschedule(task);
+                          }}
+                          aria-label={`Reagendar tarefa: ${task.title}`}
+                          className="min-h-[44px] px-2.5 py-1.5 -my-1 rounded-lg text-xs font-semibold text-text-muted hover:text-text-primary hover:bg-surface-subtle transition flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <Calendar className="w-3.5 h-3.5 opacity-70" />
+                          <span>Reagendar</span>
+                        </button>
+                      </div>
+                    )}
                   </div>
                 </div>
               );
